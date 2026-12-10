@@ -1350,6 +1350,17 @@ func scanFrame(_ bmp: Bitmap, top: Int, x0: Int, x1: Int, avatarX: Range<Int>, b
     return FrameScan(height: h, sig: sig, blank: blank, avatar: avatar, volatile: [Bool](repeating: false, count: h))
 }
 
+let kOcrMaxGrabTries = 40      // 画面一直大面积在变时，最多截多少张来等它稳定（约 8 秒）
+
+/// 截图还没稳定时要不要接着等。tries 是已经截了几张，changed 是最近两次比较里有变化的像素行数。
+/// 只是局部在变（动图）就不等了，那些行标成「一直在变」、比对时跳过；
+/// 一半以上的行都在变（图片正在加载、版面在调整、列表还没停稳），就接着等。
+func keepWaitingForStableFrame(tries: Int, changed: Int, height: Int) -> Bool {
+    if tries < 6 { return true }
+    if tries >= kOcrMaxGrabTries { return false }
+    return changed * 2 >= height
+}
+
 struct ShiftMatch: Equatable {
     let shift: Int         // cur 的第 y 行对应 prev 的第 y + shift 行（往更早的方向滚动时为正）
     let ratio: Double      // 重叠区域里有内容的像素行中，签名一致的比例
@@ -1361,14 +1372,17 @@ struct ShiftMatch: Equatable {
 func registerShift(prev: FrameScan, cur: FrameScan, expected: Int?) -> ShiftMatch? {
     let h = min(prev.height, cur.height)
     guard h > 60 else { return nil }
-    // 两帧完全一样：没有滚动
+    // 两帧完全一样：没有滚动。
+    // 要比过足够多的像素行才算数：整幅画面都在变（图片正在加载、版面在调整、列表还没停稳）时每一行都被标成「一直在变」，
+    // 一行都没比，不能当成「没有滚动」（否则连着几步都这样就会被误判成已经到头）
     var same = true
-    var infoAll = 0
+    var infoAll = 0, compared = 0
     for y in 0..<h where !cur.volatile[y] && !prev.volatile[y] {
+        compared += 1
         if cur.sig[y] != prev.sig[y] { same = false; break }
         if !cur.blank[y] { infoAll += 1 }
     }
-    if same { return ShiftMatch(shift: 0, ratio: 1, informative: infoAll) }
+    if same && compared >= max(24, h / 4) { return ShiftMatch(shift: 0, ratio: 1, informative: infoAll) }
 
     var cands: [ShiftMatch] = []
     for s in -(h - 20)...(h - 20) {
@@ -4026,10 +4040,12 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
     var bg = (255, 255, 255)
     var bgKnown = false
     /// 截一张稳定的图：连续两张一样才算稳定；一直在变的像素行（动图）标记出来，比对时跳过。
+    var grabTries = 0, grabVolatile = 0      // 最近一次 grab 截了几张、标了多少行「一直在变」（--trace-steps 用）
     func grab() -> (Capture, FrameScan)? {
         var last: (Capture, FrameScan)?
         var diffs: [[Int]] = []
-        for _ in 0..<6 {
+        var tries = 0
+        while true {
             guard let cap = captureWindow(win) else { break }
             let top = Int(kOcrListTop * cap.scale)
             if !bgKnown {
@@ -4038,13 +4054,19 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
             }
             let s = scanFrame(cap.bitmap, top: top, x0: Int(kOcrAvatarLeft * cap.scale), x1: cap.bitmap.width - Int(kOcrRightInset * cap.scale),
                               avatarX: Int(kOcrAvatarLeft * cap.scale)..<Int(kOcrAvatarRight * cap.scale), bg: bg)
+            tries += 1
             if let l = last, l.1.height == s.height {
                 var d: [Int] = []
                 for y in 0..<s.height where l.1.sig[y] != s.sig[y] { d.append(y) }
-                if d.isEmpty { return (cap, s) }
+                if d.isEmpty {
+                    grabTries = tries
+                    grabVolatile = 0
+                    return (cap, s)
+                }
                 diffs.append(d)
             }
             last = (cap, s)
+            if !keepWaitingForStableFrame(tries: tries, changed: Set(diffs.suffix(2).joined()).count, height: s.height) { break }
             usleep(110_000)
         }
         guard let l = last else { return nil }
@@ -4054,6 +4076,8 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
                 for k in max(0, y - 2)...min(s.height - 1, y + 2) { s.volatile[k] = true }
             }
         }
+        grabTries = tries
+        grabVolatile = s.volatile.filter { $0 }.count
         return (l.0, s)
     }
 
@@ -4164,6 +4188,8 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
     }
 
     /// 采集循环的一步。返回 false 表示该停了（原因写在 stopReason 里）。
+    let traceSteps = args.flags.contains("trace-steps")
+    var restarts = 0             // 连续多少次「接不上、记缺口、重新开始」
     func step() -> Bool {
         if gInterrupted != 0 {
             stopReason = "用户中断"
@@ -4212,6 +4238,10 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
                 m = registerShift(prev: scan, cur: s2, expected: expectedShift(req))
             }
         }
+        if traceSteps {
+            let got = m.map { "位移 \($0.shift) 像素行，吻合 \(Int($0.ratio * 100))%，有效行 \($0.informative)" } ?? "接不上"
+            print("    [第 \(steps) 步] 请求 \(req) 点，截图 \(grabTries) 张，一直在变的行 \(grabVolatile)/\(s2.height)；\(got)；idle=\(idle) failures=\(failures)")
+        }
         guard let match = m else {
             failures += 1
             if failures <= 3 {
@@ -4225,7 +4255,13 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
                     return true
                 }
             }
-            // 实在接不上：记一个缺口，从当前画面重新开始
+            // 实在接不上：记一个缺口，从当前画面重新开始。
+            // 连着几次都是这样（画面一直在变，怎么都对不上）就停下，不能没完没了地记缺口
+            restarts += 1
+            if restarts > 3 {
+                stopReason = "连续多步都和上一张截图接不上（画面一直在变），无法继续"
+                return false
+            }
             guard let (c4, s4) = grab() else {
                 stopReason = "截图失败"
                 return false
@@ -4255,6 +4291,7 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
         if match.ratio < 0.9 { lowMatches += 1 }
         idle = 0
         failures = 0
+        restarts = 0
         shrink = min(1, shrink * 1.5)
         col.docTopPx += match.shift
         cap = c2
@@ -4687,6 +4724,23 @@ func runSelftest() -> Int32 {
     let vbUnmarked = FrameScan(height: 600, sig: vSig, blank: vBlank, avatar: vbBase.avatar, volatile: [Bool](repeating: false, count: 600))
     check(registerShift(prev: fa, cur: vb, expected: 400)?.shift == 410, "配准：跳过一直在变的像素行")
     check(registerShift(prev: fa, cur: vbUnmarked, expected: 400) == nil, "配准：动图占了大半个重叠区又没标出来时，宁可报对不上")
+    // 整幅画面都在变（每一行都标成了「一直在变」）：一行都没比过，不能当成「没有滚动」
+    let moved = frameOf(docSig, docBlank, 1410)
+    let allVol = FrameScan(height: 600, sig: moved.sig, blank: moved.blank, avatar: moved.avatar, volatile: [Bool](repeating: true, count: 600))
+    var mostVol = [Bool](repeating: true, count: 600)
+    for y in 0..<100 { mostVol[y] = false }
+    let fewLeft = FrameScan(height: 600, sig: fa.sig, blank: fa.blank, avatar: fa.avatar, volatile: mostVol)
+    var someVol = [Bool](repeating: false, count: 600)
+    for y in 200..<420 { someVol[y] = true }
+    let stillSame = FrameScan(height: 600, sig: fa.sig, blank: fa.blank, avatar: fa.avatar, volatile: someVol)
+    check(registerShift(prev: fa, cur: allVol, expected: 400)?.shift != 0 && registerShift(prev: allVol, cur: fa, expected: 400)?.shift != 0
+          && registerShift(prev: fa, cur: fewLeft, expected: 400)?.shift == 0 && (registerShift(prev: fa, cur: fewLeft, expected: 400)?.informative ?? 0) >= 24
+          && registerShift(prev: fa, cur: stillSame, expected: 400)?.shift == 0,
+          "配准：整幅画面都在变时不当成「没有滚动」；只有一部分在变、其余完全相同时仍然算没有滚动")
+    check(keepWaitingForStableFrame(tries: 3, changed: 0, height: 1166) && !keepWaitingForStableFrame(tries: 6, changed: 240, height: 1166)
+          && keepWaitingForStableFrame(tries: 6, changed: 600, height: 1166) && keepWaitingForStableFrame(tries: 39, changed: 1166, height: 1166)
+          && !keepWaitingForStableFrame(tries: 40, changed: 1166, height: 1166),
+          "截图：只是局部在变（动图）不多等，大半个画面都在变时接着等，但有上限")
     check(runs([false, true, true, false, false, true, false, true], from: 0, to: 8, maxGap: 1) == [1..<3, 5..<8], "连续区段（允许小空隙）")
 
     func od(_ s: String) -> String { return parseOcrDate(s, calendar: cal).map { fmt.string(from: $0) } ?? "nil" }

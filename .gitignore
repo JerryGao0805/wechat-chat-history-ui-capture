@@ -1,0 +1,9 @@
+# 导出结果：里面是聊天原文，不要提交
+output/
+*.partial.jsonl
+
+# 编译出来的可执行文件
+/wechat_ui_export
+
+# macOS
+.DS_Store

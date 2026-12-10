@@ -1,0 +1,3317 @@
+#!/usr/bin/env swift
+//
+// wechat_ui_export.swift
+//
+// 通过 macOS 辅助功能接口（Accessibility API）读取 Mac 微信里某个会话的消息，
+// 自动翻页直到最早一条，导出为 CSV / JSON。
+// 只「读界面 + 滚动 + 点开聊天记录窗口」：不读微信进程内存、不解密数据库、不发送任何消息。
+//
+// 用法（先在微信主窗口里打开要导出的会话）：
+//   swift wechat_ui_export.swift selftest                 逻辑自测（不需要微信）
+//   swift wechat_ui_export.swift probe [--show-text]      探测微信窗口的界面结构（默认把文本脱敏）
+//   swift wechat_ui_export.swift export [选项]            导出当前打开的会话
+//
+// export 默认从该会话的「聊天记录」窗口采集：每行自带「年月日 时:分」，所以每条消息都有精确时间。
+// 窗口没打开时脚本会自己点主窗口右上角的「聊天记录」按钮。
+//
+// 发送人：界面文本里不含发送人，所以脚本对「聊天记录」窗口截图，用系统自带的文字识别读出每行的昵称，
+// 再映射成 me / other（自己的昵称取自主窗口左侧栏的头像按钮，单聊时对方就是会话名）。
+// 截图由系统的 screencapture 写成临时文件，读进内存后立刻删除，不保留。
+// 没有屏幕录制权限时照常导出，只是 sender 全部为 unknown。
+//
+// export 选项：
+//   --name 名称          输出文件名用的会话名（默认取自窗口标题）
+//   --out 目录           输出目录（默认 ./output）
+//   --max-messages N     最多导出最近 N 条
+//   --since yyyy-MM-dd   只导出该日期之后的消息
+//   --me-name 昵称       自己在这个会话里显示的昵称（自动识别不对时指定，例如群里用了群昵称）
+//   --no-sender          不识别发送人（不截图，更快）
+//   --source main        改从主聊天窗口采集（时间只能取自分隔条，是近似值；不支持识别发送人）
+//   --source ocr         强制使用截图识别模式（见下）
+//   --list-index N / --list-id ID   手动指定消息列表（编号和标识符见 probe 输出）
+//   --from-current       不先滚到最新一条，从当前位置开始采集（输出文件名会带上 _part-时分秒，不覆盖已有的导出）
+//   --step N / --max-step N   每步滚动的起始 / 最大距离（点；默认按列表高度的 30% / 70%）
+//   --delay 秒 / --idle-limit N   每步之后的等待时间 / 连续多少步没有新内容就认为到头
+//
+// probe 调试选项：--list-index N 列出某个列表的全部行；--click 标题 先点一下某个按钮；
+//                 --visual 截图分析「聊天记录」窗口每行的版式。
+//
+// 前提：系统设置 → 隐私与安全性 里给运行本脚本的终端 App 打开「辅助功能」；
+//       要识别发送人还需打开「屏幕与系统音频录制」。
+// 版式依赖：行内头像、昵称的位置按微信 4.2.1 实测写死（见 kHist* 常量），微信改版后可能要调整。
+//
+// 截图识别模式：微信在一部分账号下不向辅助功能接口开放界面内容（实测主窗口标题为「微信」的账号读不到，
+// 标题为「WeChat」的账号可以）。这时 export 自动改用截图识别：先在微信里手动打开该会话的「聊天记录」窗口，
+// 脚本对这个窗口一边滚动一边截图，用系统文字识别读出发送人、时间和正文。和直接读界面相比：
+//   - 正文来自文字识别，可能有个别错字；输出多一列 ocr_conf（该条正文的最低识别置信度，0.3 / 0.5 / 1.0）
+//   - 单独发的表情符号标成 [表情符号]，夹在文字里的会丢失（通常变成空格）；图片、视频、动画表情只有占位
+//     （[图片] / [视频] / [动画表情]），图片里的字不算正文；链接 / 文件 / 转发的聊天记录等卡片保留卡片上的文字
+//   - 认不出自己的昵称：单聊自动判断，群聊需要 --me-name
+//   - 必须有「屏幕与系统音频录制」权限；窗口要完整露在屏幕上、不被别的窗口挡住，最好放在高分屏（内建显示屏）上；
+//     导出期间鼠标会被脚本移动，请不要操作电脑。速度大约每秒 5 条，记录很多时要跑很久：
+//     可以用 --since / --max-messages 分段，或者按 Ctrl+C 提前结束（已采集的部分照常写出）
+//   - 可用的选项：--name --out --max-messages --since --me-name --from-current --delay --idle-limit，
+//     --max-step N（每步最多滚动多少点，默认大半屏），--debug-layout（结束时列出非文字、低置信度的消息，正文脱敏）
+//   - 版式（列表起点、头像和日期的位置、卡片宽度）按微信 4.2.1 实测写死，见 kOcr* 常量
+// 也可以用 --source ocr 在能读界面的账号上强制使用这个模式（用来对比两种方式的结果）。
+// 直接用 swift 运行是不带优化的，截图识别模式下会慢一些；记录多时建议先编译：
+//   swiftc -O wechat_ui_export.swift -o wechat_ui_export && ./wechat_ui_export export
+
+import Cocoa
+import ApplicationServices
+import Vision
+
+let kWeChatBundleID = "com.tencent.xinWeChat"
+
+// MARK: - 纯逻辑：正则、时间标签解析、拼接去重、序列化
+
+struct RegexMatch {
+    let groups: [String]
+    let range: NSRange
+}
+
+func regexFirst(_ pattern: String, _ s: String) -> RegexMatch? {
+    guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+    let ns = s as NSString
+    guard let m = re.firstMatch(in: s, options: [], range: NSRange(location: 0, length: ns.length)) else { return nil }
+    var groups: [String] = []
+    for i in 0..<m.numberOfRanges {
+        let r = m.range(at: i)
+        groups.append(r.location == NSNotFound ? "" : ns.substring(with: r))
+    }
+    return RegexMatch(groups: groups, range: m.range)
+}
+
+struct ParsedTime: Equatable {
+    let date: Date
+    let hasTime: Bool
+}
+
+let kWeekdayCN: [String: Int] = ["日": 1, "天": 1, "一": 2, "二": 3, "三": 4, "四": 5, "五": 6, "六": 7]
+let kWeekdayEN: [String: Int] = ["sun": 1, "mon": 2, "tue": 3, "wed": 4, "thu": 5, "fri": 6, "sat": 7]
+
+func makeDay(_ y: Int, _ m: Int, _ d: Int, _ cal: Calendar) -> Date? {
+    guard (1...12).contains(m), (1...31).contains(d) else { return nil }
+    var c = DateComponents()
+    c.year = y
+    c.month = m
+    c.day = d
+    guard let date = cal.date(from: c) else { return nil }
+    let back = cal.dateComponents([.year, .month, .day], from: date)
+    return (back.year == y && back.month == m && back.day == d) ? date : nil
+}
+
+/// 解析微信界面上的时间标签，例如「14:20」「昨天 09:05」「星期三 下午2:20」「2025年3月2日 18:05」。
+/// 整个字符串必须都是时间标签才算数，普通消息（如「明天 14:20 开会」）返回 nil。
+func parseTimeLabel(_ raw: String, now: Date, calendar cal: Calendar) -> ParsedTime? {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.isEmpty || s.count > 32 { return nil }
+
+    var hour = 0
+    var minute = 0
+    var hasTime = false
+    if let m = regexFirst("(凌晨|早上|上午|中午|下午|晚上)?\\s*(\\d{1,2})[:：](\\d{2})\\s*(AM|PM)?\\s*$", s) {
+        guard var h = Int(m.groups[2]), let mi = Int(m.groups[3]), h <= 23, mi <= 59 else { return nil }
+        switch m.groups[1] {
+        case "下午", "晚上": if h < 12 { h += 12 }
+        case "中午": if h < 11 { h += 12 }
+        case "凌晨", "早上", "上午": if h == 12 { h = 0 }
+        default: break
+        }
+        let ampm = m.groups[4].uppercased()
+        if ampm == "PM", h < 12 { h += 12 }
+        if ampm == "AM", h == 12 { h = 0 }
+        guard h <= 23 else { return nil }
+        hour = h
+        minute = mi
+        hasTime = true
+        s = (s as NSString).replacingCharacters(in: m.range, with: "").trimmingCharacters(in: .whitespaces)
+    }
+
+    let today = cal.startOfDay(for: now)
+    let lower = s.lowercased()
+    let weekdaySuffix = "(?:\\s*(?:星期|周|礼拜)[一二三四五六日天])?"
+    var day: Date?
+
+    func lastWeekday(_ target: Int) -> Date? {
+        let cur = cal.component(.weekday, from: today)
+        var back = (cur - target + 7) % 7
+        if back == 0 { back = 7 }
+        return cal.date(byAdding: .day, value: -back, to: today)
+    }
+    func monthDay(_ m: Int, _ d: Int) -> Date? {
+        let y = cal.component(.year, from: today)
+        guard let cand = makeDay(y, m, d, cal) else { return makeDay(y - 1, m, d, cal) }
+        return cand > today ? makeDay(y - 1, m, d, cal) : cand
+    }
+
+    if s.isEmpty {
+        guard hasTime else { return nil }
+        day = today
+    } else if s == "今天" || lower == "today" {
+        day = today
+    } else if s == "昨天" || lower == "yesterday" {
+        day = cal.date(byAdding: .day, value: -1, to: today)
+    } else if s == "前天" {
+        day = cal.date(byAdding: .day, value: -2, to: today)
+    } else if let m = regexFirst("^(?:星期|周|礼拜)([一二三四五六日天])$", s), let wd = kWeekdayCN[m.groups[1]] {
+        day = lastWeekday(wd)
+    } else if let m = regexFirst("^(sun|mon|tue|wed|thu|fri|sat)[a-z]*$", lower), let wd = kWeekdayEN[m.groups[1]] {
+        day = lastWeekday(wd)
+    } else if let m = regexFirst("^(\\d{4})年(\\d{1,2})月(\\d{1,2})日" + weekdaySuffix + "$", s) {
+        day = makeDay(Int(m.groups[1])!, Int(m.groups[2])!, Int(m.groups[3])!, cal)
+    } else if let m = regexFirst("^(\\d{1,2})月(\\d{1,2})日" + weekdaySuffix + "$", s) {
+        day = monthDay(Int(m.groups[1])!, Int(m.groups[2])!)
+    } else if let m = regexFirst("^(\\d{4})[/\\-.](\\d{1,2})[/\\-.](\\d{1,2})$", s) {
+        day = makeDay(Int(m.groups[1])!, Int(m.groups[2])!, Int(m.groups[3])!, cal)
+    } else if let m = regexFirst("^(\\d{2})[/\\-.](\\d{1,2})[/\\-.](\\d{1,2})$", s) {
+        day = makeDay(2000 + Int(m.groups[1])!, Int(m.groups[2])!, Int(m.groups[3])!, cal)
+    } else if let m = regexFirst("^(\\d{1,2})[/\\-](\\d{1,2})$", s) {
+        day = monthDay(Int(m.groups[1])!, Int(m.groups[2])!)
+    } else {
+        return nil
+    }
+
+    guard let d = day, let full = cal.date(bySettingHour: hour, minute: minute, second: 0, of: d) else { return nil }
+    return ParsedTime(date: full, hasTime: hasTime)
+}
+
+struct MergeOutcome: Equatable {
+    var added: Int      // 新增（更早）的行数
+    var overlap: Int    // 与已采集内容重叠的行数
+    var gap: Bool       // 与已采集内容完全接不上
+    var jumped: Bool    // 视图跳到了已采集范围的内部
+    var offset: Int = 0 // 合并后 visible[k] 对应 acc[offset + k]（k 在重叠/新增范围内）
+}
+
+/// 把向上滚动后看到的一屏（visible，旧→新）拼到已采集内容（acc，旧→新）的前面。
+/// 用「visible 的尾部 == acc 的头部」的最长重叠来对齐，而不是只比对单条文本。
+/// gap 时不修改 acc，由调用方决定重试还是接受缺口。
+func mergeOlder<T: Equatable>(_ acc: inout [T], _ visible: [T]) -> MergeOutcome {
+    let n = visible.count
+    if n == 0 { return MergeOutcome(added: 0, overlap: 0, gap: false, jumped: false) }
+    if acc.isEmpty {
+        acc = visible
+        return MergeOutcome(added: n, overlap: 0, gap: false, jumped: false)
+    }
+    for i in 0..<n {
+        let len = n - i
+        if len > acc.count { continue }
+        var ok = true
+        for j in 0..<len where visible[i + j] != acc[j] {
+            ok = false
+            break
+        }
+        if ok {
+            acc.insert(contentsOf: visible[0..<i], at: 0)
+            return MergeOutcome(added: i, overlap: len, gap: false, jumped: false)
+        }
+    }
+    if let first = visible.first {
+        var off = 1
+        while off < acc.count {
+            if acc[off] == first {
+                let len = min(n, acc.count - off)
+                var ok = true
+                for j in 0..<len where visible[j] != acc[off + j] {
+                    ok = false
+                    break
+                }
+                if ok { return MergeOutcome(added: 0, overlap: len, gap: false, jumped: true, offset: off) }
+            }
+            off += 1
+        }
+    }
+    return MergeOutcome(added: 0, overlap: 0, gap: true, jumped: false)
+}
+
+func csvField(_ s: String) -> String {
+    let needsQuote = s.unicodeScalars.contains { $0 == "," || $0 == "\"" || $0 == "\n" || $0 == "\r" }
+    return needsQuote ? "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : s
+}
+
+func jsonString(_ s: String) -> String {
+    var out = "\""
+    for u in s.unicodeScalars {
+        switch u {
+        case "\"": out += "\\\""
+        case "\\": out += "\\\\"
+        case "\n": out += "\\n"
+        case "\r": out += "\\r"
+        case "\t": out += "\\t"
+        default:
+            if u.value < 0x20 {
+                out += String(format: "\\u%04x", u.value)
+            } else {
+                out.unicodeScalars.append(u)
+            }
+        }
+    }
+    return out + "\""
+}
+
+/// 把文本变成「形状」：汉字→汉，字母→a，数字→9，其余非 ASCII 符号→□，用于在不暴露内容的前提下看结构。
+func maskText(_ s: String, limit: Int = 36) -> String {
+    var out = ""
+    var n = 0
+    for ch in s {
+        if n >= limit {
+            out += "…"
+            break
+        }
+        n += 1
+        if ch.isNewline {
+            out += "⏎"
+        } else if ch.isNumber {
+            out += "9"
+        } else if ch.isLetter {
+            out += ch.isASCII ? "a" : "汉"
+        } else if ch.isASCII || ch.isPunctuation || ch.isWhitespace {
+            out.append(ch)
+        } else {
+            out += "□"
+        }
+    }
+    return out + "(\(s.count)字)"
+}
+
+func sampleIndexes(_ count: Int, head: Int, tail: Int) -> [Int] {
+    var set = Set<Int>()
+    for i in 0..<min(head, count) { set.insert(i) }
+    for i in max(0, count - tail)..<count { set.insert(i) }
+    return set.sorted()
+}
+
+func sanitizeFileName(_ s: String) -> String {
+    let bad = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t")
+    var out = String(String.UnicodeScalarView(s.unicodeScalars.map { bad.contains($0) ? "_" : $0 }))
+    out = out.trimmingCharacters(in: .whitespaces)
+    if out.count > 60 { out = String(out.prefix(60)) }
+    return out.isEmpty ? "chat" : out
+}
+
+// MARK: - 消息行模型与后处理
+
+/// 数据来源。
+/// history =「聊天记录」窗口：每行文本是「内容 + 日期时间」，从上到下为新→旧。
+/// main    = 主聊天窗口：每行只有内容，从上到下为旧→新，时间只出现在分隔条里。
+struct SourceProfile {
+    let name: String
+    let listID: String
+    let newestFirst: Bool
+    let inlineTime: Bool
+}
+
+let kHistorySource = SourceProfile(name: "history", listID: "chat_log_message_list", newestFirst: true, inlineTime: true)
+let kMainSource = SourceProfile(name: "main", listID: "chat_message_list", newestFirst: false, inlineTime: false)
+
+struct Row: Equatable {
+    var text: String
+    var frame: CGRect? = nil
+    var senderName: String = ""    // 截图识别出的发送人昵称（界面文本里不含发送人）
+    var senderSeen: Bool = false   // 是否已经做过发送人识别（识别不出时 senderName 为空）
+    var isGap: Bool = false
+
+    // 拼接对齐只看文本，不看位置和发送人（位置随滚动变化，发送人可能稍后才判断出来）
+    static func == (a: Row, b: Row) -> Bool {
+        return a.text == b.text && a.isGap == b.isGap
+    }
+}
+
+struct Message {
+    var index: Int
+    var time: String         // ISO 8601，精确到分钟
+    var timeSource: String   // exact = 该行自带时间；separator = 取自上方最近的时间分隔条（近似）；空 = 没有时间
+    var sender: String       // me / other / system / unknown
+    var senderName: String
+    var type: String
+    var content: String
+    var date: Date?
+    var conf: Float? = nil   // 截图识别模式下，正文文字识别的最低置信度
+}
+
+let kNonTextPlaceholder = "[非文字消息]"
+
+let kTypeMap: [String: String] = [
+    "图片": "image", "视频": "video", "语音": "voice", "文件": "file", "链接": "link", "动画表情": "sticker",
+    "表情": "sticker", "位置": "location", "名片": "card", "聊天记录": "forward", "转账": "transfer",
+    "红包": "red_packet", "音乐": "music", "小程序": "miniprogram", "视频号": "channels",
+    "photo": "image", "image": "image", "video": "video", "voice": "voice", "file": "file", "link": "link",
+    "sticker": "sticker", "location": "location",
+]
+
+func guessType(_ content: String) -> String {
+    if content == kNonTextPlaceholder { return "non_text" }
+    if let m = regexFirst("^\\[([^\\]\\n]{1,10})\\]", content), let t = kTypeMap[m.groups[1].lowercased()] { return t }
+    if regexFirst("^.{0,40}撤回了一条消息$", content) != nil { return "system" }
+    return "text"
+}
+
+func isoString(_ date: Date, _ cal: Calendar) -> String {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.timeZone = cal.timeZone
+    f.dateFormat = "yyyy-MM-dd'T'HH:mm:ssxxx"
+    return f.string(from: date)
+}
+
+/// 把「内容 2026年12月9日 18:05」拆成内容和时间。拆不出时间时原样返回。
+func splitInlineTime(_ title: String, now: Date, calendar cal: Calendar) -> (content: String, time: ParsedTime?) {
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let period = "(?:凌晨|早上|上午|中午|下午|晚上)?\\s*"
+    let patterns = [
+        // 微信 4.x「聊天记录」窗口实际使用的格式：完整日期 + 时间
+        "(?s)^(.*?)\\s*(\\d{4}年\\d{1,2}月\\d{1,2}日\\s+" + period + "\\d{1,2}[:：]\\d{2})$",
+        // 兜底：相对日期 + 时间
+        "(?s)^(.*?)\\s*((?:今天|昨天|前天|(?:星期|周)[一二三四五六日天]|\\d{1,2}月\\d{1,2}日)\\s+" + period + "\\d{1,2}[:：]\\d{2})$",
+    ]
+    for pattern in patterns {
+        if let m = regexFirst(pattern, t), let p = parseTimeLabel(m.groups[2], now: now, calendar: cal), p.hasTime {
+            return (m.groups[1].trimmingCharacters(in: .whitespacesAndNewlines), p)
+        }
+    }
+    return (t, nil)
+}
+
+/// 昵称归一化：只保留字母和数字并转小写，忽略空格、标点和表情（文字识别常在这些地方出入）。
+func normalizeName(_ s: String) -> String {
+    return String(s.lowercased().filter { $0.isLetter || $0.isNumber })
+}
+
+func editDistance(_ a: String, _ b: String) -> Int {
+    let x = Array(a)
+    let y = Array(b)
+    if x.isEmpty { return y.count }
+    if y.isEmpty { return x.count }
+    var prev = Array(0...y.count)
+    for i in 1...x.count {
+        var cur = [i] + Array(repeating: 0, count: y.count)
+        for j in 1...y.count {
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (x[i - 1] == y[j - 1] ? 0 : 1))
+        }
+        prev = cur
+    }
+    return prev[y.count]
+}
+
+/// 识别出的昵称与已知名字是否指同一个人：归一化后相等；或较长的名字被截断（前缀相同）；
+/// 或 5 个字以上的名字只差个别字符。短名字必须完全相等，避免「小明」「小红」被当成一个人。
+func namesMatch(_ a: String, _ b: String) -> Bool {
+    let x = normalizeName(a)
+    let y = normalizeName(b)
+    if x.isEmpty || y.isEmpty { return false }
+    if x == y { return true }
+    let (short, long) = x.count <= y.count ? (x, y) : (y, x)
+    if short.count >= 6 && long.hasPrefix(short) { return true }
+    return editDistance(x, y) <= long.count / 5
+}
+
+/// 把识别出的昵称映射成 (sender, sender_name)。
+/// ownName 是自己的昵称（已知时），chatName 是会话名（单聊时就是对方的名字）。
+func classifySenders(_ names: [String], chatName: String, ownName: String?) -> [String: (sender: String, name: String)] {
+    var out: [String: (sender: String, name: String)] = [:]
+    let distinct = Array(Set(names.filter { !$0.isEmpty }))
+    var ownMatched = false
+    for n in distinct {
+        if let own = ownName, namesMatch(n, own) {
+            out[n] = ("me", own)
+            ownMatched = true
+        } else if namesMatch(n, chatName) {
+            out[n] = ("other", chatName)
+        } else {
+            out[n] = ("other", n)
+        }
+    }
+    // 没认出自己，但一共只有两个人且其中一个就是会话名：这是单聊，另一个人就是自己
+    if !ownMatched, distinct.count == 2 {
+        let peers = distinct.filter { namesMatch($0, chatName) }
+        if peers.count == 1, let me = distinct.first(where: { $0 != peers[0] }) {
+            out[me] = ("me", ownName ?? me)
+        }
+    }
+    return out
+}
+
+/// rows 为旧→新。
+/// history 来源：每行自带时间。main 来源：时间分隔条不单独成为消息，而是作为其后消息的近似时间。
+func buildMessages(rows: [Row], source: SourceProfile, now: Date, calendar cal: Calendar,
+                   chatName: String, ownName: String?) -> [Message] {
+    var out: [Message] = []
+    var sepDate: Date?
+    let senders = classifySenders(rows.map { $0.senderName }, chatName: chatName, ownName: ownName)
+    for row in rows {
+        if row.isGap {
+            out.append(Message(index: 0, time: "", timeSource: "", sender: "system", senderName: "", type: "gap",
+                               content: "[导出缺口：此处可能有未采集到的消息]", date: nil))
+            sepDate = nil
+            continue
+        }
+        var content = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var date: Date?
+        var timeSource = ""
+        if source.inlineTime {
+            let sp = splitInlineTime(row.text, now: now, calendar: cal)
+            content = sp.content
+            date = sp.time?.date
+            if date != nil { timeSource = "exact" }
+        } else {
+            if let p = parseTimeLabel(content, now: now, calendar: cal), p.hasTime {
+                sepDate = p.date
+                continue
+            }
+            date = sepDate
+            if date != nil { timeSource = "separator" }
+        }
+        if content.isEmpty { content = kNonTextPlaceholder }
+        var type = guessType(content)
+        var sender = "unknown"
+        var name = ""
+        if let s = senders[row.senderName] {
+            sender = s.sender
+            name = s.name
+            if type == "system" { type = "text" }   // 有发送人的就是普通消息，不是系统提示
+        } else if type == "system" {
+            sender = "system"
+        }
+        out.append(Message(index: 0, time: date.map { isoString($0, cal) } ?? "", timeSource: timeSource,
+                           sender: sender, senderName: name, type: type, content: content, date: date))
+    }
+    for i in out.indices { out[i].index = i + 1 }
+    return out
+}
+
+func renderCSV(_ msgs: [Message]) -> String {
+    let withConf = msgs.contains { $0.conf != nil }
+    var lines = ["index,time,time_source,sender,sender_name,type,content" + (withConf ? ",ocr_conf" : "")]
+    for m in msgs {
+        var cols = [String(m.index), m.time, m.timeSource, m.sender, m.senderName, m.type, m.content]
+        if withConf { cols.append(m.conf.map { String(format: "%.1f", $0) } ?? "") }
+        lines.append(cols.map(csvField).joined(separator: ","))
+    }
+    return "\u{FEFF}" + lines.joined(separator: "\r\n") + "\r\n"
+}
+
+func renderJSON(_ msgs: [Message], meta: [(String, String)]) -> String {
+    var s = "{\n"
+    for (k, v) in meta { s += "  \(jsonString(k)): \(v),\n" }
+    s += "  \"messages\": [\n"
+    let items = msgs.map { m -> String in
+        var fields: [(String, String)] = [
+            ("index", String(m.index)),
+            ("time", jsonString(m.time)),
+            ("time_source", jsonString(m.timeSource)),
+            ("sender", jsonString(m.sender)),
+            ("sender_name", jsonString(m.senderName)),
+            ("type", jsonString(m.type)),
+            ("content", jsonString(m.content)),
+        ]
+        if let c = m.conf { fields.append(("ocr_conf", String(format: "%.1f", c))) }
+        return "    {" + fields.map { "\(jsonString($0.0)): \($0.1)" }.joined(separator: ", ") + "}"
+    }
+    s += items.joined(separator: ",\n")
+    s += "\n  ]\n}\n"
+    return s
+}
+
+// MARK: - 辅助功能接口封装
+
+func axCopy(_ el: AXUIElement, _ attr: String) -> AnyObject? {
+    var v: CFTypeRef?
+    return AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success ? v : nil
+}
+
+func axStr(_ el: AXUIElement, _ attr: String) -> String? {
+    return axCopy(el, attr) as? String
+}
+
+func axChildren(_ el: AXUIElement, _ attr: String = "AXChildren") -> [AXUIElement] {
+    guard let v = axCopy(el, attr) else { return [] }
+    return (v as? [AXUIElement]) ?? []
+}
+
+func axChildCount(_ el: AXUIElement) -> Int {
+    var count: CFIndex = 0
+    return AXUIElementGetAttributeValueCount(el, "AXChildren" as CFString, &count) == .success ? count : 0
+}
+
+func rectFrom(_ p: AnyObject?, _ s: AnyObject?) -> CGRect? {
+    guard let p = p, let s = s,
+          CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+    var pt = CGPoint.zero
+    var sz = CGSize.zero
+    guard AXValueGetValue(p as! AXValue, .cgPoint, &pt), AXValueGetValue(s as! AXValue, .cgSize, &sz) else { return nil }
+    return CGRect(origin: pt, size: sz)
+}
+
+func axFrame(_ el: AXUIElement) -> CGRect? {
+    return rectFrom(axCopy(el, "AXPosition"), axCopy(el, "AXSize"))
+}
+
+/// 一次取多个属性，减少跨进程调用；失败时退回逐个读取。
+func axMulti(_ el: AXUIElement, _ attrs: [String]) -> [AnyObject?] {
+    var values: CFArray?
+    let err = AXUIElementCopyMultipleAttributeValues(el, attrs as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+    if err == .success, let arr = values as? [AnyObject], arr.count == attrs.count {
+        return arr.map { v -> AnyObject? in
+            if v is NSNull { return nil }
+            if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError { return nil }
+            return v
+        }
+    }
+    return attrs.map { axCopy(el, $0) }
+}
+
+func axNames(_ el: AXUIElement, actions: Bool = false) -> [String] {
+    var names: CFArray?
+    let err = actions ? AXUIElementCopyActionNames(el, &names) : AXUIElementCopyAttributeNames(el, &names)
+    guard err == .success, let arr = names as? [String] else { return [] }
+    return arr
+}
+
+func ensureTrusted(prompt: Bool) -> Bool {
+    return AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": prompt] as CFDictionary)
+}
+
+func printPermissionHelp() {
+    print("""
+    ✗ 当前终端没有「辅助功能」权限，无法读取微信窗口。
+      请打开：系统设置 → 隐私与安全性 → 辅助功能，
+      给运行本脚本的终端 App（例如 Visual Studio Code / 终端 / iTerm）打开开关，然后重新运行。
+    """)
+}
+
+func findWeChat() -> (NSRunningApplication, AXUIElement)? {
+    guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: kWeChatBundleID).first else { return nil }
+    let el = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(el, 3.0)
+    return (app, el)
+}
+
+func axWindows(_ appEl: AXUIElement) -> [AXUIElement] {
+    let w = axChildren(appEl, "AXWindows")
+    return w.isEmpty ? axChildren(appEl).filter { axStr($0, "AXRole") == "AXWindow" } : w
+}
+
+func bringToFront(_ app: NSRunningApplication, _ appEl: AXUIElement) {
+    app.activate(options: [.activateAllWindows])
+    AXUIElementSetAttributeValue(appEl, "AXFrontmost" as CFString, kCFBooleanTrue)
+    if let w = axWindows(appEl).first {
+        AXUIElementPerformAction(w, "AXRaise" as CFString)
+    }
+}
+
+/// 在窗口里（不进入列表内部）按角色和标题找一个控件。
+func findElement(_ appEl: AXUIElement, role: String, title: String) -> AXUIElement? {
+    var found: AXUIElement?
+    var nodes = 0
+    func walk(_ el: AXUIElement, _ depth: Int) {
+        if found != nil || nodes > 8000 || depth > 30 { return }
+        nodes += 1
+        let v = axMulti(el, ["AXRole", "AXTitle", "AXDescription"])
+        let r = (v[0] as? String) ?? ""
+        if r == role, (v[1] as? String) == title || (v[2] as? String) == title {
+            found = el
+            return
+        }
+        if kListRoles.contains(r) { return }
+        for c in axChildren(el) { walk(c, depth + 1) }
+    }
+    for w in axWindows(appEl) { walk(w, 0) }
+    return found
+}
+
+func clickCenter(_ el: AXUIElement) -> Bool {
+    guard let f = axFrame(el), f.width > 0, f.height > 0 else { return false }
+    let p = CGPoint(x: f.midX, y: f.midY)
+    guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p, mouseButton: .left),
+          let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p, mouseButton: .left) else { return false }
+    down.post(tap: .cghidEventTap)
+    usleep(60_000)
+    up.post(tap: .cghidEventTap)
+    return true
+}
+
+/// 点一下控件：优先用辅助功能的 AXPress，不支持时退回到在控件中心模拟鼠标点击。
+func press(_ el: AXUIElement) -> Bool {
+    if AXUIElementPerformAction(el, "AXPress" as CFString) == .success { return true }
+    return clickCenter(el)
+}
+
+func fmtRect(_ r: CGRect?) -> String {
+    guard let r = r else { return "frame=?" }
+    return "frame=(\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))×\(Int(r.height)))"
+}
+
+let kListRoles: Set<String> = ["AXList", "AXTable", "AXOutline"]
+
+struct ListInfo {
+    let el: AXUIElement
+    let role: String
+    let title: String
+    let desc: String
+    let ident: String
+    let frame: CGRect?
+    let childCount: Int
+    let path: String
+}
+
+/// 微信在某些账号下不向辅助功能接口暴露界面内容：窗口下面只有标题栏的几个按钮。
+/// 数一数各窗口里的节点，不到 limit 个就认为界面被隐藏了（正常的聊天窗口有几十个以上）。
+func interfaceHidden(_ appEl: AXUIElement, limit: Int = 15) -> Bool {
+    var n = 0
+    func walk(_ el: AXUIElement, _ depth: Int) {
+        if n >= limit || depth > 12 { return }
+        n += 1
+        for k in axChildren(el) { walk(k, depth + 1) }
+    }
+    for w in axWindows(appEl) { walk(w, 0) }
+    return n < limit
+}
+
+func printHiddenHelp() {
+    print("""
+    ✗ 微信没有向辅助功能接口开放界面内容（窗口里只能看到标题栏按钮），读不到会话和消息的文本。
+      这不是权限问题：同一台电脑、同一个微信安装包，换一个账号登录就能读到。
+      实测（微信 4.2.1）：主窗口标题是「WeChat」的账号能读到，标题是「微信」的账号读不到；
+      重启微信、切到前台、反复读取都没有用。
+      这种情况下 export 会自动改用截图识别：请先在微信里手动打开该会话的「聊天记录」窗口，再运行 export。
+    """)
+}
+
+/// 找出窗口里所有列表类容器（不进入列表内部）。probe 与 export 用同一套编号。
+func surveyLists(_ appEl: AXUIElement, maxDepth: Int = 40, maxNodes: Int = 20000) -> [ListInfo] {
+    var out: [ListInfo] = []
+    var nodes = 0
+    func walk(_ el: AXUIElement, _ depth: Int, _ path: String) {
+        if nodes >= maxNodes || depth > maxDepth { return }
+        nodes += 1
+        let role = axStr(el, "AXRole") ?? "?"
+        let p = path.isEmpty ? role : path + ">" + role
+        if kListRoles.contains(role) {
+            out.append(ListInfo(el: el, role: role, title: axStr(el, "AXTitle") ?? "", desc: axStr(el, "AXDescription") ?? "",
+                                ident: axStr(el, "AXIdentifier") ?? "", frame: axFrame(el), childCount: axChildCount(el), path: p))
+            return
+        }
+        for c in axChildren(el) { walk(c, depth + 1, p) }
+    }
+    for w in axWindows(appEl) { walk(w, 0, "") }
+    return out
+}
+
+func describeList(_ i: Int, _ l: ListInfo) -> String {
+    return "#\(i) \(l.role) title=«\(l.title)» desc=«\(l.desc)» id=«\(l.ident)» children=\(l.childCount) \(fmtRect(l.frame))"
+}
+
+// MARK: - 截图与文字识别（用于判断发送人）
+
+struct Bitmap {
+    let width: Int
+    let height: Int
+    let bytes: [UInt8]   // RGBA，第 0 行是图像顶部
+
+    init?(_ image: CGImage) {
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0, let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        let ok = buf.withUnsafeMutableBytes { ptr -> Bool in
+            guard let ctx = CGContext(data: ptr.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard ok else { return nil }
+        width = w
+        height = h
+        bytes = buf
+    }
+
+    func rgb(_ x: Int, _ y: Int) -> (Int, Int, Int) {
+        let i = (y * width + x) * 4
+        return (Int(bytes[i]), Int(bytes[i + 1]), Int(bytes[i + 2]))
+    }
+}
+
+struct Capture {
+    let image: CGImage
+    let bitmap: Bitmap
+    let origin: CGPoint   // 截图左上角的屏幕坐标（点）
+    let scale: CGFloat    // 像素 / 点
+
+    /// 屏幕坐标（点）→ 截图内的像素矩形，超出部分裁掉。
+    func pixelRect(_ r: CGRect) -> CGRect {
+        let p = CGRect(x: (r.minX - origin.x) * scale, y: (r.minY - origin.y) * scale,
+                       width: r.width * scale, height: r.height * scale).integral
+        return p.intersection(CGRect(x: 0, y: 0, width: bitmap.width, height: bitmap.height))
+    }
+
+    func crop(_ r: CGRect) -> CGImage? {
+        let p = pixelRect(r)
+        return p.width >= 2 && p.height >= 2 ? image.cropping(to: p) : nil
+    }
+}
+
+/// 截取屏幕上的一块区域（点坐标）。截图文件读入内存后立即删除，不留在磁盘上。
+func captureRegion(_ rect: CGRect) -> Capture? {
+    let r = rect.integral
+    let path = NSTemporaryDirectory() + "wechat_ui_export_\(getpid())_\(UInt32.random(in: 0...UInt32.max)).png"
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    proc.arguments = ["-x", "-t", "png", "-R", "\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height))", path]
+    do { try proc.run() } catch { return nil }
+    proc.waitUntilExit()
+    let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+    try? FileManager.default.removeItem(atPath: path)
+    guard proc.terminationStatus == 0, let d = data,
+          let src = CGImageSourceCreateWithData(d as CFData, nil),
+          let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
+          let bmp = Bitmap(img) else { return nil }
+    return Capture(image: img, bitmap: bmp, origin: r.origin, scale: CGFloat(img.width) / r.width)
+}
+
+struct OCRLine {
+    let text: String
+    let box: CGRect       // 相对被识别图像左上角的点坐标
+    let confidence: Float
+}
+
+func recognizeText(_ image: CGImage, scale: CGFloat) -> [OCRLine] {
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .accurate
+    req.recognitionLanguages = ["zh-Hans", "en-US"]
+    req.usesLanguageCorrection = false
+    do {
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([req])
+    } catch {
+        return []
+    }
+    let w = CGFloat(image.width) / scale
+    let h = CGFloat(image.height) / scale
+    let lines: [OCRLine] = (req.results ?? []).compactMap { obs in
+        guard let cand = obs.topCandidates(1).first else { return nil }
+        let b = obs.boundingBox
+        return OCRLine(text: cand.string,
+                       box: CGRect(x: b.minX * w, y: (1 - b.maxY) * h, width: b.width * w, height: b.height * h),
+                       confidence: cand.confidence)
+    }
+    return lines.sorted { abs($0.box.minY - $1.box.minY) > 4 ? $0.box.minY < $1.box.minY : $0.box.minX < $1.box.minX }
+}
+
+/// 一块像素区域里出现最多的颜色（每通道量化到 16 级），当作背景色。
+func dominantColor(_ bmp: Bitmap, _ r: CGRect) -> (Int, Int, Int) {
+    var counts: [Int: Int] = [:]
+    let x0 = max(0, Int(r.minX)), x1 = min(bmp.width, Int(r.maxX))
+    let y0 = max(0, Int(r.minY)), y1 = min(bmp.height, Int(r.maxY))
+    var y = y0
+    while y < y1 {
+        var x = x0
+        while x < x1 {
+            let (cr, cg, cb) = bmp.rgb(x, y)
+            counts[(cr >> 4) << 8 | (cg >> 4) << 4 | (cb >> 4), default: 0] += 1
+            x += 2
+        }
+        y += 2
+    }
+    guard let best = counts.max(by: { $0.value < $1.value })?.key else { return (255, 255, 255) }
+    return (((best >> 8) & 15) * 16 + 8, ((best >> 4) & 15) * 16 + 8, (best & 15) * 16 + 8)
+}
+
+// 「聊天记录」窗口里一行的版式（微信 4.2.1 实测；单位为点，相对该行左上角）：
+// 左边是头像，头像右侧第一行是发送人昵称，同一行右端是日期时间，下面才是消息内容。
+let kHistAvatarRect = CGRect(x: 27, y: 15, width: 28, height: 28)   // 头像内部（避开圆角边缘）
+let kHistNameLeft: CGFloat = 58          // 昵称区域的左边界
+let kHistNameRightInset: CGFloat = 160   // 右端留给日期时间的宽度
+let kHistNameTop: CGFloat = 4
+let kHistNameHeight: CGFloat = 28
+let kHistHeaderHeight: CGFloat = 46      // 行顶部这么高的区域完整可见，才能识别发送人
+
+/// 从截图里识别「聊天记录」窗口每一行的发送人昵称。
+/// 昵称识别不出来时（例如昵称全是表情），退而用头像区分不同的人，记为「未识别昵称1、2…」。
+final class SenderResolver {
+    private var avatars: [(sig: [Int], label: String)] = []
+    private(set) var ocrCalls = 0
+    private(set) var avatarFallbacks = 0
+
+    private func avatarSignature(_ cap: Capture, _ row: CGRect) -> [Int]? {
+        let r = cap.pixelRect(CGRect(x: row.minX + kHistAvatarRect.minX, y: row.minY + kHistAvatarRect.minY,
+                                     width: kHistAvatarRect.width, height: kHistAvatarRect.height))
+        guard r.width >= 12, r.height >= 12 else { return nil }
+        let n = 6
+        var sig: [Int] = []
+        for gy in 0..<n {
+            for gx in 0..<n {
+                let x0 = Int(r.minX) + Int(r.width) * gx / n, x1 = Int(r.minX) + Int(r.width) * (gx + 1) / n
+                let y0 = Int(r.minY) + Int(r.height) * gy / n, y1 = Int(r.minY) + Int(r.height) * (gy + 1) / n
+                var sum = (0, 0, 0)
+                var count = 0
+                for y in y0..<y1 {
+                    for x in x0..<x1 {
+                        let c = cap.bitmap.rgb(x, y)
+                        sum = (sum.0 + c.0, sum.1 + c.1, sum.2 + c.2)
+                        count += 1
+                    }
+                }
+                let d = max(1, count)
+                sig += [sum.0 / d, sum.1 / d, sum.2 / d]
+            }
+        }
+        return sig
+    }
+
+    /// 返回这一行的发送人昵称。行顶部没有完整显示在列表里时返回 nil（下次再试）；
+    /// 这一行没有头像也没有昵称（不是普通消息）时返回空字符串。
+    func resolve(_ cap: Capture, rowFrame: CGRect, listFrame: CGRect) -> String? {
+        guard rowFrame.minY >= listFrame.minY - 0.5, rowFrame.minY + kHistHeaderHeight <= listFrame.maxY + 0.5 else { return nil }
+        let nameRect = CGRect(x: rowFrame.minX + kHistNameLeft, y: rowFrame.minY + kHistNameTop,
+                              width: rowFrame.width - kHistNameLeft - kHistNameRightInset, height: kHistNameHeight)
+        if let img = cap.crop(nameRect) {
+            ocrCalls += 1
+            let name = recognizeText(img, scale: cap.scale).map { $0.text }.joined(separator: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { return name }
+        }
+        guard let sig = avatarSignature(cap, rowFrame) else { return "" }
+        // 头像区域几乎是纯色：这一行没有头像
+        var lo = [255, 255, 255], hi = [0, 0, 0]
+        for (i, v) in sig.enumerated() {
+            lo[i % 3] = min(lo[i % 3], v)
+            hi[i % 3] = max(hi[i % 3], v)
+        }
+        if (0..<3).allSatisfy({ hi[$0] - lo[$0] < 12 }) { return "" }
+        avatarFallbacks += 1
+        for a in avatars {
+            let dist = zip(a.sig, sig).reduce(0) { $0 + abs($1.0 - $1.1) } / sig.count
+            if dist < 10 { return a.label }
+        }
+        let label = "未识别昵称\(avatars.count + 1)"
+        avatars.append((sig, label))
+        return label
+    }
+}
+
+/// 截一张列表区域的图，并保证截图和行坐标对应同一时刻：截图前后各读一次行，位置没变才算数。
+/// 返回截图和按屏幕顺序排列的行。列表一直在动（滚动动画没停）时返回 nil。
+func stableCapture(_ list: AXUIElement, listFrame: CGRect) -> (cap: Capture, rows: [Row])? {
+    for _ in 0..<6 {
+        let a = readRows(list)
+        guard let cap = captureRegion(listFrame) else { return nil }
+        let b = readRows(list)
+        if a.count == b.count, zip(a, b).allSatisfy({ $0.text == $1.text && abs($0.frame!.minY - $1.frame!.minY) < 0.5 }) {
+            return (cap, b)
+        }
+        usleep(120_000)
+    }
+    return nil
+}
+
+/// 自己的昵称：主窗口左侧栏最上面那个头像按钮的标题。找不到时返回 nil。
+func detectOwnNickname(_ appEl: AXUIElement) -> String? {
+    var best: (y: CGFloat, name: String)?
+    var nodes = 0
+    func walk(_ el: AXUIElement, _ depth: Int) {
+        if nodes > 400 || depth > 3 { return }
+        nodes += 1
+        let v = axMulti(el, ["AXRole", "AXTitle", "AXPosition", "AXSize"])
+        let role = (v[0] as? String) ?? ""
+        if role == "AXButton", let title = v[1] as? String, !title.isEmpty, let f = rectFrom(v[2], v[3]),
+           f.minX < 40, f.width >= 28, f.width <= 48, abs(f.width - f.height) <= 2, axChildCount(el) == 0 {
+            if best == nil || f.minY < best!.y { best = (f.minY, title) }
+        }
+        if kListRoles.contains(role) { return }
+        for c in axChildren(el) { walk(c, depth + 1) }
+    }
+    for w in axWindows(appEl) where axStr(w, "AXSubrole") == "AXStandardWindow" { walk(w, 0) }
+    return best?.name
+}
+
+/// probe --visual：截一张「聊天记录」窗口的图，输出每行里文字块的位置（文字脱敏）和左侧区域的形状，
+/// 用来确定头像、昵称在一行里的位置。不输出聊天内容。
+func runVisualProbe(_ app: NSRunningApplication, _ appEl: AXUIElement) -> Int32 {
+    guard CGPreflightScreenCaptureAccess() else {
+        print("✗ 没有「屏幕录制」权限。")
+        return 2
+    }
+    bringToFront(app, appEl)
+    usleep(500_000)
+    guard let info = openHistoryList(appEl) else {
+        print("✗ 没能打开「聊天记录」窗口。")
+        return 1
+    }
+    if let w = axCopy(info.el, "AXWindow"), CFGetTypeID(w) == AXUIElementGetTypeID() {
+        AXUIElementPerformAction(w as! AXUIElement, "AXRaise" as CFString)
+        usleep(500_000)
+    }
+    guard let lf = axFrame(info.el), let cap = captureRegion(lf) else {
+        print("✗ 截图失败。")
+        return 1
+    }
+    let rows = readRows(info.el)
+    print("列表 \(fmtRect(lf))，截图 \(cap.bitmap.width)×\(cap.bitmap.height) 像素，缩放 \(cap.scale)，可见行 \(rows.count)")
+    print("自己的昵称（左侧栏头像按钮）：" + (detectOwnNickname(appEl).map { shown($0, private: true) } ?? "未找到"))
+    let resolver = SenderResolver()
+    for (i, row) in rows.enumerated() {
+        guard let f = row.frame else { continue }
+        let vis = f.intersection(lf)
+        let pr = cap.pixelRect(vis)
+        let bg = dominantColor(cap.bitmap, pr)
+        print("[\(i)] 行 \(fmtRect(f)) 完整可见=\(lf.contains(f)) 背景色=\(bg) 文本=" + shown(row.text, private: true))
+        let t0 = Date()
+        let who = resolver.resolve(cap, rowFrame: f, listFrame: lf)
+        print("      发送人识别：" + (who.map { $0.isEmpty ? "（无头像无昵称）" : shown($0, private: true) } ?? "（行顶部不完整，跳过）")
+              + String(format: "，耗时 %.0f 毫秒", Date().timeIntervalSince(t0) * 1000))
+        if let img = cap.crop(vis) {
+            for line in recognizeText(img, scale: cap.scale) {
+                let b = line.box
+                print("      文字块 x=\(Int(b.minX)) y=\(Int(b.minY)) w=\(Int(b.width)) h=\(Int(b.height)) 置信度=\(String(format: "%.2f", line.confidence)) " + shown(line.text, private: true))
+            }
+        }
+        if i < 2 {
+            // 左侧 96 点宽的区域，每个字符代表 3×3 点：# 表示大部分像素不是背景色
+            let cell = 3.0 * cap.scale
+            var yy = pr.minY
+            while yy + cell <= pr.maxY {
+                var lineStr = "      "
+                var xx = pr.minX
+                while xx + cell <= pr.minX + 96 * cap.scale {
+                    var non = 0
+                    var total = 0
+                    for py in Int(yy)..<Int(yy + cell) {
+                        for px in Int(xx)..<Int(xx + cell) {
+                            let (cr, cg, cb) = cap.bitmap.rgb(px, py)
+                            total += 1
+                            if abs(cr - bg.0) + abs(cg - bg.1) + abs(cb - bg.2) > 40 { non += 1 }
+                        }
+                    }
+                    lineStr += non * 2 > total ? "#" : (non * 10 > total ? "+" : ".")
+                    xx += cell
+                }
+                print(lineStr)
+                yy += cell
+            }
+        }
+    }
+    return 0
+}
+
+// MARK: - 截图识别模式（微信不向辅助功能接口暴露界面时的后备方案）
+//
+// 思路：把「聊天记录」窗口的列表当成一张很长的纵向图。每滚动一步截一张图，用逐行像素签名
+// 算出这一步实际滚了多少像素（配准），于是每张图里的文字和图块都能换算成「长图坐标」；
+// 每张图只取上一张图还没覆盖到的那一段，所以同一行文字只识别一次，不需要按文本去重
+// （文字识别的结果两次未必一样，按文本去重不可靠）。最后按每条消息左侧的头像把长图切成一条条消息。
+
+struct ScreenWindow {
+    let id: Int
+    let rect: CGRect      // 屏幕坐标（点）
+    let title: String
+}
+
+/// 在屏幕上找微信的「聊天记录」窗口。只看系统的窗口列表，不依赖辅助功能树。
+func findHistoryWindowOnScreen(pid: pid_t) -> ScreenWindow? {
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    for w in list where (w[kCGWindowOwnerPID as String] as? Int32) == pid {
+        let name = (w[kCGWindowName as String] as? String) ?? ""
+        guard name.contains("聊天记录") || name.lowercased().contains("chat history"),
+              let b = w[kCGWindowBounds as String] as? [String: Any],
+              let r = CGRect(dictionaryRepresentation: b as CFDictionary),
+              let id = w[kCGWindowNumber as String] as? Int, r.width > 200, r.height > 300 else { continue }
+        return ScreenWindow(id: id, rect: r, title: name)
+    }
+    return nil
+}
+
+/// 屏幕上某一点最上面的普通窗口的编号（用来确认滚轮事件会落到目标窗口上）。
+func topWindowID(at p: CGPoint) -> Int? {
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    for w in list {
+        guard (w[kCGWindowLayer as String] as? Int) == 0, ((w[kCGWindowAlpha as String] as? Double) ?? 1) > 0.01,
+              let b = w[kCGWindowBounds as String] as? [String: Any],
+              let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.contains(p) else { continue }
+        return w[kCGWindowNumber as String] as? Int
+    }
+    return nil
+}
+
+/// 截取一个窗口本身的画面（不含阴影；被别的窗口挡住一部分也能截到）。截图读入内存后立即删除。
+func captureWindow(_ w: ScreenWindow) -> Capture? {
+    let path = NSTemporaryDirectory() + "wechat_ui_export_\(getpid())_\(UInt32.random(in: 0...UInt32.max)).png"
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    proc.arguments = ["-x", "-o", "-t", "png", "-l", "\(w.id)", path]
+    do { try proc.run() } catch { return nil }
+    proc.waitUntilExit()
+    let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+    try? FileManager.default.removeItem(atPath: path)
+    guard proc.terminationStatus == 0, let d = data,
+          let src = CGImageSourceCreateWithData(d as CFData, nil),
+          let img = CGImageSourceCreateImageAtIndex(src, 0, nil),
+          let bmp = Bitmap(img) else { return nil }
+    return Capture(image: img, bitmap: bmp, origin: w.rect.origin, scale: CGFloat(img.width) / w.rect.width)
+}
+
+// 「聊天记录」窗口的版面（微信 4.2.1 实测；单位为点，相对窗口左上角）
+let kOcrListTop: CGFloat = 137         // 标题栏 + 搜索框 + 分类标签的总高度，下面才是消息列表
+let kOcrAvatarLeft: CGFloat = 20       // 头像所在的竖条
+let kOcrAvatarRight: CGFloat = 60
+let kOcrContentLeft: CGFloat = 62      // 昵称和正文从这里开始
+let kOcrRightInset: CGFloat = 16       // 右边缘留给滚动条，不参与比对
+let kOcrDateWidth: CGFloat = 175       // 行首右端日期时间所占的宽度
+let kOcrWrapMargin: CGFloat = 117      // 正文折行处到窗口右边缘的距离
+let kOcrHeadHeight: CGFloat = 19       // 头像顶部往下这么高是「昵称 + 日期」那一行
+let kOcrCardWidth: CGFloat = 248       // 链接 / 文件 / 转发等卡片的固定宽度
+/// 与背景色相差超过这个值（三通道绝对差之和）就算有内容。取得很小，是为了把白底图片（255）和列表背景（250）分开。
+let kOcrInkThreshold = 8
+
+/// 列表区域里出现最多的颜色（精确值），当作背景色。
+func exactBackground(_ bmp: Bitmap, top: Int) -> (Int, Int, Int) {
+    var counts: [Int: Int] = [:]
+    var y = top
+    while y < bmp.height {
+        var x = 0
+        while x < bmp.width {
+            let c = bmp.rgb(x, y)
+            counts[c.0 << 16 | c.1 << 8 | c.2, default: 0] += 1
+            x += 5
+        }
+        y += 5
+    }
+    guard let best = counts.max(by: { $0.value < $1.value })?.key else { return (255, 255, 255) }
+    return ((best >> 16) & 255, (best >> 8) & 255, best & 255)
+}
+
+/// 一帧列表区域的逐像素行扫描结果。
+struct FrameScan {
+    let height: Int        // 列表区域的像素行数
+    let sig: [UInt64]      // 每个像素行的内容签名
+    let blank: [Bool]      // 该像素行是否全是背景
+    let avatar: [Bool]     // 该像素行在头像竖条里是否有内容
+    var volatile: [Bool]   // 该像素行的内容一直在变（动图、正在加载的图片），比对时跳过
+}
+
+/// 扫描位图里从 top 像素行开始的列表区域。x0..<x1 是参与比对的列范围（避开滚动条）。
+func scanFrame(_ bmp: Bitmap, top: Int, x0: Int, x1: Int, avatarX: Range<Int>, bg: (Int, Int, Int)) -> FrameScan {
+    let h = max(0, bmp.height - top)
+    var sig = [UInt64](repeating: 0, count: h)
+    var blank = [Bool](repeating: true, count: h)
+    var avatar = [Bool](repeating: false, count: h)
+    let w = bmp.width
+    bmp.bytes.withUnsafeBufferPointer { p in
+        for y in 0..<h {
+            var hsh: UInt64 = 1469598103934665603
+            var isBlank = true
+            var av = false
+            let base = (top + y) * w * 4
+            var x = x0
+            while x < x1 {
+                let i = base + x * 4
+                let r = Int(p[i]), g = Int(p[i + 1]), b = Int(p[i + 2])
+                hsh = (hsh ^ UInt64((r >> 2) << 12 | (g >> 2) << 6 | (b >> 2))) &* 1099511628211
+                if abs(r - bg.0) + abs(g - bg.1) + abs(b - bg.2) > kOcrInkThreshold {
+                    isBlank = false
+                    if avatarX.contains(x) { av = true }
+                }
+                x += 1
+            }
+            sig[y] = hsh
+            blank[y] = isBlank
+            avatar[y] = av
+        }
+    }
+    return FrameScan(height: h, sig: sig, blank: blank, avatar: avatar, volatile: [Bool](repeating: false, count: h))
+}
+
+struct ShiftMatch: Equatable {
+    let shift: Int         // cur 的第 y 行对应 prev 的第 y + shift 行（往更早的方向滚动时为正）
+    let ratio: Double      // 重叠区域里有内容的像素行中，签名一致的比例
+    let informative: Int   // 重叠区域里有内容的像素行数
+}
+
+/// 帧间配准：算出后一帧相对前一帧滚动了多少像素行。对不上时返回 nil。
+/// 内容有周期性（连着几条一模一样的消息）时会有多个位移都对得上，取离 expected 最近的那个。
+func registerShift(prev: FrameScan, cur: FrameScan, expected: Int?) -> ShiftMatch? {
+    let h = min(prev.height, cur.height)
+    guard h > 60 else { return nil }
+    // 两帧完全一样：没有滚动
+    var same = true
+    var infoAll = 0
+    for y in 0..<h where !cur.volatile[y] && !prev.volatile[y] {
+        if cur.sig[y] != prev.sig[y] { same = false; break }
+        if !cur.blank[y] { infoAll += 1 }
+    }
+    if same { return ShiftMatch(shift: 0, ratio: 1, informative: infoAll) }
+
+    var cands: [ShiftMatch] = []
+    for s in -(h - 20)...(h - 20) {
+        let y0 = max(0, -s), y1 = min(h, h - s)
+        var info = 0, hit = 0
+        var y = y0
+        while y < y1 {
+            let py = y + s
+            if !(cur.blank[y] && prev.blank[py]) && !cur.volatile[y] && !prev.volatile[py] {
+                info += 1
+                if cur.sig[y] == prev.sig[py] { hit += 1 }
+            }
+            y += 1
+        }
+        if info >= 24 { cands.append(ShiftMatch(shift: s, ratio: Double(hit) / Double(info), informative: info)) }
+    }
+    guard let best = cands.map({ $0.ratio }).max() else { return nil }
+    if best >= 0.6 {
+        let good = cands.filter { $0.ratio >= best - 0.04 }
+        if let e = expected {
+            return good.min { a, b in
+                let da = abs(a.shift - e), db = abs(b.shift - e)
+                return da != db ? da < db : a.ratio > b.ratio
+            }
+        }
+        return good.max { a, b in a.ratio != b.ratio ? a.ratio < b.ratio : a.informative < b.informative }
+    }
+    // 画面里有没被认出来的动态内容时吻合度会偏低：只接受预期位移附近、且是全局最好的那个
+    if let e = expected {
+        let near = cands.filter { abs($0.shift - e) <= 40 && $0.ratio >= 0.3 && Double($0.informative) * $0.ratio >= 40 }
+        if let n = near.max(by: { $0.ratio < $1.ratio }), n.ratio >= best - 0.04 { return n }
+    }
+    return nil
+}
+
+/// 布尔数组里连续为 true 的区段（允许中间有不超过 maxGap 的空隙）。
+func runs(_ flags: [Bool], from: Int, to: Int, maxGap: Int) -> [Range<Int>] {
+    var out: [Range<Int>] = []
+    var start = -1
+    var last = -1
+    var y = max(0, from)
+    let end = min(flags.count, to)
+    while y < end {
+        if flags[y] {
+            if start < 0 {
+                start = y
+            } else if y - last > maxGap + 1 {
+                out.append(start..<(last + 1))
+                start = y
+            }
+            last = y
+        }
+        y += 1
+    }
+    if start >= 0 { out.append(start..<(last + 1)) }
+    return out
+}
+
+/// 一块非背景的内容（缩略图、卡片、表情，或者没被文字识别认出来的字），坐标为点。
+struct InkBlob {
+    var rect: CGRect
+    var fill: Double            // 外接矩形里有内容的格子占比
+    var colorful: Double        // 有内容的格子里，明显带颜色（不是灰阶）的占比
+    var animated = false        // 画面一直在变（动画表情）
+    var isGraphic: Bool { return rect.height >= 24 }
+}
+
+/// 在像素行 [y0, y1)、像素列 [x0, x1) 里找非背景的连通块（y 相对列表区域顶部）。
+func findBlobs(_ bmp: Bitmap, top: Int, y0: Int, y1: Int, x0: Int, x1: Int, bg: (Int, Int, Int), scale: CGFloat) -> [InkBlob] {
+    let cell = max(2, Int(2 * scale))
+    let gw = max(0, (x1 - x0) / cell), gh = max(0, (y1 - y0) / cell)
+    guard gw > 0, gh > 0 else { return [] }
+    var ink = [UInt8](repeating: 0, count: gw * gh)      // 0 无内容，1 灰阶内容，2 彩色内容
+    let w = bmp.width
+    bmp.bytes.withUnsafeBufferPointer { p in
+        for gy in 0..<gh {
+            for gx in 0..<gw {
+                var any = false
+                var color = false
+                for dy in 0..<cell {
+                    let base = (top + y0 + gy * cell + dy) * w * 4
+                    for dx in 0..<cell {
+                        let i = base + (x0 + gx * cell + dx) * 4
+                        let r = Int(p[i]), g = Int(p[i + 1]), b = Int(p[i + 2])
+                        if abs(r - bg.0) + abs(g - bg.1) + abs(b - bg.2) > kOcrInkThreshold {
+                            any = true
+                            if max(r, g, b) - min(r, g, b) > 40 { color = true }
+                        }
+                    }
+                }
+                ink[gy * gw + gx] = any ? (color ? 2 : 1) : 0
+            }
+        }
+    }
+    var seen = [Bool](repeating: false, count: gw * gh)
+    var out: [InkBlob] = []
+    var stack: [Int] = []
+    // 8 邻域，并允许横向隔一格相连（同一行文字的相邻字之间有空隙）
+    let neighbors = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1), (2, 0), (-2, 0)]
+    let unit = CGFloat(cell) / scale
+    for start in 0..<(gw * gh) where ink[start] != 0 && !seen[start] {
+        stack.removeAll(keepingCapacity: true)
+        stack.append(start)
+        seen[start] = true
+        var minX = gw, maxX = 0, minY = gh, maxY = 0, n = 0, nc = 0
+        while let i = stack.popLast() {
+            let x = i % gw, y = i / gw
+            minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
+            n += 1
+            if ink[i] == 2 { nc += 1 }
+            for (dx, dy) in neighbors {
+                let nx = x + dx, ny = y + dy
+                guard nx >= 0, ny >= 0, nx < gw, ny < gh else { continue }
+                let j = ny * gw + nx
+                if ink[j] != 0 && !seen[j] {
+                    seen[j] = true
+                    stack.append(j)
+                }
+            }
+        }
+        let rect = CGRect(x: CGFloat(x0) / scale + CGFloat(minX) * unit, y: CGFloat(y0) / scale + CGFloat(minY) * unit,
+                          width: CGFloat(maxX - minX + 1) * unit, height: CGFloat(maxY - minY + 1) * unit)
+        let area = (maxX - minX + 1) * (maxY - minY + 1)
+        out.append(InkBlob(rect: rect, fill: Double(n) / Double(area), colorful: Double(nc) / Double(n)))
+    }
+    return out
+}
+
+/// 一块像素区域缩成 n×n 后每格的平均颜色。
+func gridSignature(_ bmp: Bitmap, x0: Int, x1: Int, y0: Int, y1: Int, n: Int = 6) -> [Int] {
+    var sig: [Int] = []
+    guard x1 - x0 >= n, y1 - y0 >= n else { return sig }
+    for gy in 0..<n {
+        for gx in 0..<n {
+            let xa = x0 + (x1 - x0) * gx / n, xb = x0 + (x1 - x0) * (gx + 1) / n
+            let ya = y0 + (y1 - y0) * gy / n, yb = y0 + (y1 - y0) * (gy + 1) / n
+            var sum = (0, 0, 0)
+            var count = 0
+            for y in ya..<yb {
+                for x in xa..<xb {
+                    let c = bmp.rgb(x, y)
+                    sum = (sum.0 + c.0, sum.1 + c.1, sum.2 + c.2)
+                    count += 1
+                }
+            }
+            let d = max(1, count)
+            sig += [sum.0 / d, sum.1 / d, sum.2 / d]
+        }
+    }
+    return sig
+}
+
+/// 把一小块图像放大后单独识别（很短的文字、单个字符夹在整幅图里容易被漏掉）。
+func recognizeEnlarged(_ image: CGImage, scale: CGFloat, bg: (Int, Int, Int), factor: Int = 3, margin: Int = 60) -> [OCRLine] {
+    let w = image.width * factor + margin * 2, h = image.height * factor + margin * 2
+    guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
+    ctx.setFillColor(red: CGFloat(bg.0) / 255, green: CGFloat(bg.1) / 255, blue: CGFloat(bg.2) / 255, alpha: 1)
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.interpolationQuality = .high
+    ctx.draw(image, in: CGRect(x: margin, y: margin, width: image.width * factor, height: image.height * factor))
+    guard let big = ctx.makeImage() else { return [] }
+    return recognizeText(big, scale: scale * CGFloat(factor))
+}
+
+/// 长图坐标里的一行文字（y 为点，从采集起点算起）。
+struct DocLine {
+    var text: String
+    var x0: CGFloat
+    var x1: CGFloat
+    var y0: CGFloat
+    var y1: CGFloat
+    var conf: Float
+    var midY: CGFloat { return (y0 + y1) / 2 }
+    var height: CGFloat { return y1 - y0 }
+}
+
+/// 长图坐标里的一个头像（每条消息一个）。
+struct DocAvatar {
+    var y0: CGFloat
+    var y1: CGFloat
+    var sig: [Int]      // 头像缩成 6×6 后的颜色，用来在昵称识别不出时区分不同的人
+}
+
+/// 把一帧帧截图拼成长图坐标下的文字、头像和图块。
+final class OcrCollector {
+    let scale: CGFloat
+    let width: CGFloat           // 窗口宽度（点）
+    var docTopPx = 0             // 当前帧的列表顶部在长图里的像素行
+    var committedPx = 0          // 长图里已经取走内容的下边界（像素行）
+    var lines: [DocLine] = []
+    var avatars: [DocAvatar] = []
+    var blobs: [InkBlob] = []    // 图形，以及没被文字识别解释掉的零散内容
+    var gapsAt: [CGFloat] = []   // 没能接上的位置（长图坐标，点）
+    var lastCutLocal = 0         // 最近一帧里取到的下边界（帧内像素行）
+    var ocrMillis = 0
+    var rescued = 0              // 整幅识别漏掉、放大后补识别出来的文字块数
+    var recognize = true         // 自测时关掉文字识别
+
+    init(scale: CGFloat, width: CGFloat) {
+        self.scale = scale
+        self.width = width
+    }
+
+    /// 接不上时从当前画面重新开始：跳过画面顶部不完整的那条消息，从第一个完整的头像开始取。
+    func restartAfterGap(_ scan: FrameScan) {
+        gapsAt.append(CGFloat(committedPx) / scale)
+        let first = runs(scan.avatar, from: 0, to: scan.height, maxGap: Int(4 * scale)).first { $0.lowerBound > Int(2 * scale) }
+        let from = max(0, (first?.lowerBound ?? 0) - Int(6 * scale))
+        docTopPx = committedPx - from
+    }
+
+    /// 取走这一帧里还没取过的那一段。final 为 true 时一直取到帧底（已经滚到头了）。
+    func ingest(_ cap: Capture, _ scan: FrameScan, bg: (Int, Int, Int), final: Bool) {
+        let h = scan.height
+        var from = committedPx - docTopPx
+        if from < 0 {
+            // 上一帧取到的位置已经滚出了画面：中间有一段没采到
+            gapsAt.append(CGFloat(committedPx) / scale)
+            committedPx = docTopPx
+            from = 0
+        }
+        var cut = h
+        if !final {
+            cut = -1
+            var run = 0
+            var y = h - 1
+            while y > from {
+                if scan.blank[y] {
+                    run += 1
+                    if run >= 3 { cut = y + 1; break }
+                } else {
+                    run = 0
+                }
+                y -= 1
+            }
+            if cut < 0 {
+                // 从上次取到的位置到帧底没有一条空白带（一张很高的图占满了画面）
+                if from > h / 3 { lastCutLocal = from; return }
+                cut = h   // 再不取就要滚出画面了，只好硬切在帧底
+            }
+        }
+        lastCutLocal = cut
+        guard cut > from else { return }
+        let top = cap.bitmap.height - h
+        let topPt = CGFloat(docTopPx) / scale
+        let fromPt = CGFloat(from) / scale, cutPt = CGFloat(cut) / scale
+
+        // 文字：识别整个列表区域，只留中心落在本段里的行
+        var frameLines: [OCRLine] = []
+        if recognize, let crop = cap.image.cropping(to: CGRect(x: 0, y: top, width: cap.bitmap.width, height: h)) {
+            let t0 = Date()
+            frameLines = recognizeText(crop, scale: scale)
+            ocrMillis += Int(Date().timeIntervalSince(t0) * 1000)
+        }
+        for l in frameLines where l.box.midY > fromPt && l.box.midY <= cutPt {
+            lines.append(DocLine(text: l.text, x0: l.box.minX, x1: l.box.maxX, y0: l.box.minY + topPt, y1: l.box.maxY + topPt, conf: l.confidence))
+        }
+
+        // 头像
+        let ax0 = Int(kOcrAvatarLeft * scale), ax1 = Int(kOcrAvatarRight * scale)
+        for r in runs(scan.avatar, from: from, to: cut, maxGap: Int(4 * scale)) {
+            let hPt = CGFloat(r.count) / scale
+            guard hPt >= 22, hPt <= 46 else { continue }
+            avatars.append(DocAvatar(y0: CGFloat(r.lowerBound) / scale + topPt, y1: CGFloat(r.upperBound) / scale + topPt,
+                                     sig: gridSignature(cap.bitmap, x0: ax0, x1: ax1, y0: top + r.lowerBound, y1: top + r.upperBound)))
+        }
+
+        // 正文区域里的图块
+        let found = findBlobs(cap.bitmap, top: top, y0: from, y1: cut, x0: Int(kOcrContentLeft * scale),
+                              x1: cap.bitmap.width - Int(kOcrRightInset * scale), bg: bg, scale: scale)
+        let graphics = found.filter { $0.isGraphic }
+        for var b in graphics {
+            let ya = max(0, Int(b.rect.minY * scale)), yb = min(h, Int(b.rect.maxY * scale))
+            if yb > ya {
+                var moving = 0
+                for y in ya..<yb where scan.volatile[y] { moving += 1 }
+                b.animated = moving * 4 >= (yb - ya)
+            }
+            b.rect.origin.y += topPt
+            blobs.append(b)
+        }
+        // 零散的小块：被识别出的文字盖住的不管；剩下的，彩色的当作表情符号，灰阶的放大后再识别一次
+        var loose: [InkBlob] = []
+        for b in found where !b.isGraphic && b.rect.height >= 3 && b.rect.width >= 2 {
+            let c = CGPoint(x: b.rect.midX, y: b.rect.midY)
+            if graphics.contains(where: { $0.rect.insetBy(dx: -2, dy: -2).contains(c) }) { continue }
+            if frameLines.contains(where: { $0.box.insetBy(dx: -5, dy: -4).contains(c) }) { continue }
+            loose.append(b)
+        }
+        loose.sort { abs($0.rect.midY - $1.rect.midY) > 6 ? $0.rect.midY < $1.rect.midY : $0.rect.minX < $1.rect.minX }
+        var groups: [[InkBlob]] = []
+        for b in loose {
+            if let last = groups.last?.last, abs(last.rect.midY - b.rect.midY) <= 8, b.rect.minX - last.rect.maxX <= 30 {
+                groups[groups.count - 1].append(b)
+            } else {
+                groups.append([b])
+            }
+        }
+        for g in groups {
+            var box = g[0].rect
+            for b in g.dropFirst() { box = box.union(b.rect) }
+            let colorful = g.map { $0.colorful }.max() ?? 0
+            var text = ""
+            var conf: Float = 0
+            if recognize && colorful < 0.3 {
+                let pad = box.insetBy(dx: -6, dy: -3)
+                let px = CGRect(x: pad.minX * scale, y: CGFloat(top) + pad.minY * scale, width: pad.width * scale, height: pad.height * scale).integral
+                if let crop = cap.image.cropping(to: px) {
+                    let got = recognizeEnlarged(crop, scale: scale, bg: bg)
+                    text = got.map { $0.text }.joined(separator: " ").trimmingCharacters(in: .whitespaces)
+                    conf = got.map { $0.confidence }.min() ?? 0
+                }
+            }
+            if !text.isEmpty {
+                rescued += 1
+                lines.append(DocLine(text: text, x0: box.minX, x1: box.maxX, y0: box.minY + topPt, y1: box.maxY + topPt, conf: conf))
+            } else {
+                var b = InkBlob(rect: box, fill: 1, colorful: colorful)
+                b.rect.origin.y += topPt
+                blobs.append(b)
+            }
+        }
+        committedPx = docTopPx + cut
+    }
+}
+
+let kOcrDatePattern = #"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(\d{1,2})\s*[:：.]\s*(\d{2})"#
+
+/// 解析行首的「2026年12月9日 20:56」（文字识别可能丢掉空格、把冒号认成别的符号）。
+func parseOcrDate(_ s: String, calendar cal: Calendar) -> Date? {
+    guard let m = regexFirst(kOcrDatePattern, s) else { return nil }
+    let v = m.groups.dropFirst().map { Int($0) ?? -1 }
+    guard v.count == 5, v[0] >= 2010, v[0] <= 2100, (1...12).contains(v[1]), (1...31).contains(v[2]),
+          (0...23).contains(v[3]), (0...59).contains(v[4]) else { return nil }
+    var c = DateComponents()
+    c.year = v[0]
+    c.month = v[1]
+    c.day = v[2]
+    c.hour = v[3]
+    c.minute = v[4]
+    return cal.date(from: c)
+}
+
+/// 长图里切出来的一条消息。
+struct OcrRow {
+    var top: CGFloat                 // 头像顶部（长图坐标，点）
+    var bottom: CGFloat              // 下一条消息的头像顶部
+    var avatarSig: [Int] = []
+    var nameLines: [DocLine] = []
+    var dateLine: DocLine?
+    var lines: [DocLine] = []        // 行首以下的文字
+    var blobs: [InkBlob] = []        // 行首以下的图块
+    var gapBefore = false            // 这条消息上方（更新的方向）有一段没采到
+}
+
+/// 按头像把长图切成一条条消息（从上到下，即新→旧）。
+func splitRows(lines: [DocLine], avatars: [DocAvatar], blobs: [InkBlob], gapsAt: [CGFloat] = [], width: CGFloat, docEnd: CGFloat) -> [OcrRow] {
+    let dateLeft = width - kOcrDateWidth
+    func isDate(_ l: DocLine) -> Bool { return l.x0 >= dateLeft && regexFirst(kOcrDatePattern, l.text) != nil }
+    var starts: [(y: CGFloat, sig: [Int])] = avatars.sorted { $0.y0 < $1.y0 }.map { (y: $0.y0, sig: $0.sig) }
+    // 头像没检测到（比如头像几乎是纯背景色）但行首的日期在：也算一条消息的开头
+    let avatarYs = starts.map { $0.y }
+    var extra: [(y: CGFloat, sig: [Int])] = []
+    for l in lines where isDate(l) {
+        let y = l.y0 - 4
+        var lo = 0, hi = avatarYs.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if avatarYs[mid] < y { lo = mid + 1 } else { hi = mid }
+        }
+        let near = [lo - 1, lo].contains { $0 >= 0 && $0 < avatarYs.count && abs(avatarYs[$0] - y) <= 14 }
+        if !near { extra.append((y: y, sig: [])) }
+    }
+    if !extra.isEmpty {
+        starts += extra
+        starts.sort { $0.y < $1.y }
+    }
+    let sortedLines = lines.sorted { $0.midY < $1.midY }
+    let sortedBlobs = blobs.sorted { $0.rect.midY < $1.rect.midY }
+    let sortedGaps = gapsAt.sorted()
+    var li = 0, bi = 0, gi = 0
+    var rows: [OcrRow] = []
+    for (i, s) in starts.enumerated() {
+        let bottom = i + 1 < starts.count ? starts[i + 1].y : docEnd
+        var row = OcrRow(top: s.y, bottom: bottom, avatarSig: s.sig)
+        while gi < sortedGaps.count && sortedGaps[gi] <= s.y + 1 {
+            row.gapBefore = true
+            gi += 1
+        }
+        let lower = s.y - 4, upper = bottom - 4
+        let headBottom = s.y + kOcrHeadHeight
+        while li < sortedLines.count && sortedLines[li].midY < lower { li += 1 }
+        while li < sortedLines.count && sortedLines[li].midY < upper {
+            let l = sortedLines[li]
+            if l.midY < headBottom {
+                if isDate(l) { row.dateLine = l } else { row.nameLines.append(l) }
+            } else {
+                row.lines.append(l)
+            }
+            li += 1
+        }
+        while bi < sortedBlobs.count && sortedBlobs[bi].rect.midY < lower { bi += 1 }
+        while bi < sortedBlobs.count && sortedBlobs[bi].rect.midY < upper {
+            if sortedBlobs[bi].rect.midY >= headBottom { row.blobs.append(sortedBlobs[bi]) }
+            bi += 1
+        }
+        rows.append(row)
+    }
+    return rows
+}
+
+/// 把正文的若干行拼成一段文字。行尾接近折行边界的认为是自动折行，直接接上；否则保留换行。
+func joinWrappedLines(_ ls: [DocLine], wrapEdge: CGFloat) -> String {
+    // 先把同一视觉行上被拆开的片段合并
+    var visual: [(text: String, x1: CGFloat, midY: CGFloat)] = []
+    let sorted = ls.sorted { abs($0.midY - $1.midY) > 6 ? $0.midY < $1.midY : $0.x0 < $1.x0 }
+    for l in sorted {
+        let t = l.text.trimmingCharacters(in: .whitespaces)
+        if t.isEmpty { continue }
+        if let last = visual.last, abs(last.midY - l.midY) <= 6 {
+            visual[visual.count - 1].text += " " + t
+            visual[visual.count - 1].x1 = max(last.x1, l.x1)
+        } else {
+            visual.append((text: t, x1: l.x1, midY: l.midY))
+        }
+    }
+    var out = ""
+    for (i, v) in visual.enumerated() {
+        if i > 0 {
+            if visual[i - 1].x1 >= wrapEdge - 45 {
+                if let a = out.last, let b = v.text.first, a.isASCII, b.isASCII,
+                   a.isLetter || a.isNumber, b.isLetter || b.isNumber {
+                    out += " "
+                }
+            } else {
+                out += "\n"
+            }
+        }
+        out += v.text
+    }
+    return out
+}
+
+/// 一条消息整理后的结果。
+struct ComposedRow {
+    var name: String           // 识别出的发送人昵称
+    var date: Date?
+    var content: String
+    var conf: Float            // 用到的文字里最低的识别置信度（没有文字时为 1）
+    var avatarSig: [Int]
+    var gapBefore: Bool
+    var unread: Bool           // 有内容没能识别出来
+}
+
+/// 卡片（链接、文件、转发的聊天记录等）按里面的文字猜类型，返回方括号里的标签。
+func cardLabel(_ texts: [String]) -> String {
+    let all = texts.joined(separator: "\n")
+    let footer = texts.last ?? ""
+    if footer.contains("聊天记录") || regexFirst("的聊天记录$", texts.first ?? "") != nil { return "聊天记录" }
+    if footer.contains("小程序") { return "小程序" }
+    if footer.contains("视频号") { return "视频号" }
+    if footer.contains("名片") { return "名片" }
+    if all.contains("微信转账") || footer.contains("转账") { return "转账" }
+    if all.contains("微信红包") || footer.contains("红包") { return "红包" }
+    if footer.contains("位置") { return "位置" }
+    if regexFirst(#"(^|\n)\s*\d+(\.\d+)?\s*(B|KB|MB|GB|K|M|G)\s*($|\n)"#, all) != nil { return "文件" }
+    return "链接"
+}
+
+/// 把切出来的一条消息整理成发送人、时间、正文。
+func composeOcrRow(_ r: OcrRow, wrapEdge: CGFloat, calendar cal: Calendar) -> ComposedRow {
+    var nameLines = r.nameLines.sorted { $0.x0 < $1.x0 }
+    var date = r.dateLine.flatMap { parseOcrDate($0.text, calendar: cal) }
+    if date == nil {
+        // 昵称太长时，日期可能和昵称被识别成同一行
+        for i in nameLines.indices {
+            if let m = regexFirst(kOcrDatePattern, nameLines[i].text), let d = parseOcrDate(nameLines[i].text, calendar: cal) {
+                date = d
+                nameLines[i].text = (nameLines[i].text as NSString).replacingCharacters(in: m.range, with: "")
+                break
+            }
+        }
+    }
+    let name = nameLines.map { $0.text.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
+
+    // 图形：相互重叠的并成一块
+    var graphics: [InkBlob] = []
+    for b in r.blobs.filter({ $0.isGraphic }).sorted(by: { $0.rect.minY < $1.rect.minY }) {
+        if let i = graphics.firstIndex(where: { $0.rect.insetBy(dx: -3, dy: -3).intersects(b.rect) }) {
+            let merged = graphics[i].rect.union(b.rect)
+            graphics[i].fill = (graphics[i].fill * Double(graphics[i].rect.width * graphics[i].rect.height)
+                                + b.fill * Double(b.rect.width * b.rect.height)) / Double(merged.width * merged.height)
+            graphics[i].colorful = max(graphics[i].colorful, b.colorful)
+            graphics[i].animated = graphics[i].animated || b.animated
+            graphics[i].rect = merged
+        } else {
+            graphics.append(b)
+        }
+    }
+    var parts: [(y: CGFloat, text: String)] = []
+    var used: [DocLine] = []
+    var free: [DocLine] = []
+    var inside: [[DocLine]] = Array(repeating: [], count: graphics.count)
+    for l in r.lines {
+        let c = CGPoint(x: (l.x0 + l.x1) / 2, y: l.midY)
+        if let i = graphics.firstIndex(where: { $0.rect.insetBy(dx: -3, dy: -3).contains(c) }) {
+            inside[i].append(l)
+        } else {
+            free.append(l)
+        }
+    }
+    for (i, g) in graphics.enumerated() {
+        let ls = inside[i].sorted { abs($0.midY - $1.midY) > 5 ? $0.midY < $1.midY : $0.x0 < $1.x0 }
+        // 卡片：固定宽度的白底块，里面有正常字号、靠左缩进的文字
+        let cardText = ls.filter { $0.height >= 9.5 && $0.x0 >= g.rect.minX + 5 && $0.x0 <= g.rect.minX + 150 }
+        let looksLikeCard = abs(g.rect.width - kOcrCardWidth) <= 5 && g.fill >= 0.9 && g.colorful < 0.3
+            && cardText.contains { $0.x0 <= g.rect.minX + 16 }
+        if looksLikeCard {
+            let texts = cardText.map { $0.text.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            parts.append((y: g.rect.minY, text: "[" + cardLabel(texts) + "] " + texts.joined(separator: "\n")))
+            used += cardText
+        } else if g.animated {
+            parts.append((y: g.rect.minY, text: "[动画表情]"))
+        } else if let d = ls.first(where: { regexFirst(#"^\d{1,2}:\d{2}(:\d{2})?$"#, $0.text.trimmingCharacters(in: .whitespaces)) != nil }) {
+            parts.append((y: g.rect.minY, text: "[视频] " + d.text.trimmingCharacters(in: .whitespaces)))
+        } else {
+            parts.append((y: g.rect.minY, text: "[图片]"))
+        }
+    }
+    if !free.isEmpty {
+        parts.append((y: free.map { $0.y0 }.min() ?? 0, text: joinWrappedLines(free, wrapEdge: wrapEdge)))
+        used += free
+    }
+    // 没被文字解释掉的零散小块：彩色的是表情符号，其余的是没认出来的内容
+    var unread = false
+    let loose = r.blobs.filter { !$0.isGraphic }.sorted { $0.rect.minY < $1.rect.minY }
+    let emojiCount = loose.filter { $0.colorful >= 0.3 }.count
+    if emojiCount > 0 {
+        parts.append((y: loose.first { $0.colorful >= 0.3 }?.rect.minY ?? 0, text: Array(repeating: "[表情符号]", count: min(emojiCount, 20)).joined()))
+    }
+    if loose.contains(where: { $0.colorful < 0.3 }) {
+        unread = true
+        parts.append((y: loose.first { $0.colorful < 0.3 }?.rect.minY ?? 0, text: "[未识别]"))
+    }
+    parts.sort { $0.y < $1.y }
+    var content = parts.map { $0.text }.filter { !$0.isEmpty }.joined(separator: "\n")
+    if content.isEmpty { content = kNonTextPlaceholder }
+    let conf = used.map { $0.conf }.min() ?? 1
+    return ComposedRow(name: name, date: date, content: content, conf: conf, avatarSig: r.avatarSig, gapBefore: r.gapBefore, unread: unread)
+}
+
+/// 用头像给识别出的昵称纠错：同一个头像的消息里，取出现最多的昵称；
+/// 个别行昵称没识别出来或者识别错了个别字时，改用这个昵称。昵称完全识别不出的人记为「未识别昵称N」。
+func canonicalNames(_ rows: [ComposedRow]) -> [String] {
+    func distance(_ a: [Int], _ b: [Int]) -> Int {
+        guard a.count == b.count, !a.isEmpty else { return Int.max }
+        var sum = 0
+        for i in a.indices { sum += abs(a[i] - b[i]) }
+        return sum / a.count
+    }
+    var centers: [[Int]] = []
+    var cluster = [Int](repeating: -1, count: rows.count)
+    for (i, r) in rows.enumerated() where !r.avatarSig.isEmpty {
+        if let c = centers.firstIndex(where: { distance($0, r.avatarSig) < 10 }) {
+            cluster[i] = c
+        } else {
+            centers.append(r.avatarSig)
+            cluster[i] = centers.count - 1
+        }
+    }
+    var counts: [[String: Int]] = Array(repeating: [:], count: centers.count)
+    for (i, r) in rows.enumerated() where cluster[i] >= 0 && !r.name.isEmpty {
+        counts[cluster[i]][r.name, default: 0] += 1
+    }
+    var unnamed = 0
+    let majority: [String] = counts.map { c in
+        if let best = c.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key }) { return best.key }
+        unnamed += 1
+        return "未识别昵称\(unnamed)"
+    }
+    return rows.enumerated().map { i, r in
+        guard cluster[i] >= 0 else { return r.name }
+        let m = majority[cluster[i]]
+        if r.name.isEmpty || namesMatch(r.name, m) { return m }
+        // 头像相同基本就是同一个人：两个字以上的昵称只差个别字时，也按多数的写法
+        let a = normalizeName(r.name), b = normalizeName(m)
+        if a.count >= 2, b.count >= 2, editDistance(a, b) <= max(1, max(a.count, b.count) / 3) { return m }
+        return r.name
+    }
+}
+
+/// rows 为旧→新。
+func buildOcrMessages(_ rows: [ComposedRow], calendar cal: Calendar, chatName: String, ownName: String?) -> [Message] {
+    let names = canonicalNames(rows)
+    let senders = classifySenders(names, chatName: chatName, ownName: ownName)
+    var out: [Message] = []
+    for (i, r) in rows.enumerated() {
+        var sender = "unknown"
+        var name = names[i]
+        if let s = senders[names[i]] {
+            sender = s.sender
+            name = s.name
+        }
+        var type = guessType(r.content)
+        if type == "system" { type = "text" }
+        var m = Message(index: 0, time: r.date.map { isoString($0, cal) } ?? "", timeSource: r.date != nil ? "exact" : "",
+                        sender: sender, senderName: name, type: type, content: r.content, date: r.date)
+        m.conf = r.conf
+        out.append(m)
+        // 新→旧方向上「这条上方有缺口」，换成旧→新就是缺口在这条之后
+        if r.gapBefore {
+            out.append(Message(index: 0, time: "", timeSource: "", sender: "system", senderName: "", type: "gap",
+                               content: "[导出缺口：此处可能有未采集到的消息]", date: nil))
+        }
+    }
+    for i in out.indices { out[i].index = i + 1 }
+    return out
+}
+
+// MARK: - 命令行参数
+
+struct Args {
+    var cmd: String
+    var flags: Set<String> = []
+    var opts: [String: String] = [:]
+
+    static let valued: Set<String> = ["depth", "max-nodes", "list-index", "list-id", "name", "out", "source", "max-messages",
+                                      "since", "step", "max-step", "delay", "me-name", "idle-limit", "press", "click"]
+
+    init(_ argv: [String]) {
+        cmd = argv.count > 1 ? argv[1] : "help"
+        var i = 2
+        while i < argv.count {
+            let a = argv[i]
+            if a.hasPrefix("--") {
+                let key = String(a.dropFirst(2))
+                if let eq = key.firstIndex(of: "=") {
+                    opts[String(key[..<eq])] = String(key[key.index(after: eq)...])
+                } else if Args.valued.contains(key), i + 1 < argv.count {
+                    opts[key] = argv[i + 1]
+                    i += 1
+                } else {
+                    flags.insert(key)
+                }
+            }
+            i += 1
+        }
+    }
+
+    func int(_ k: String) -> Int? { return opts[k].flatMap { Int($0) } }
+    func double(_ k: String) -> Double? { return opts[k].flatMap { Double($0) } }
+}
+
+// MARK: - probe：探测界面结构
+
+var gShowText = false
+
+let kPublicRoles: Set<String> = ["AXList", "AXTable", "AXOutline", "AXScrollArea", "AXGroup", "AXButton", "AXToolbar",
+                                 "AXSplitGroup", "AXTabGroup", "AXMenuButton", "AXPopUpButton", "AXRadioButton",
+                                 "AXCheckBox", "AXTextField", "AXTextArea", "AXSplitter", "AXScrollBar"]
+let kKnownChrome: Set<String> = ["微信", "WeChat", "Weixin", "消息", "Messages", "聊天记录", "Chat History", "搜索", "Search",
+                                 "通讯录", "Contacts", "会话", "Chats", "聊天", "聊天信息", "Chat Info"]
+
+func shown(_ s: String, private priv: Bool) -> String {
+    let flat = s.replacingOccurrences(of: "\n", with: "⏎")
+    if gShowText { return "«" + (flat.count > 80 ? String(flat.prefix(80)) + "…" : flat) + "»" }
+    if kKnownChrome.contains(s) || (!priv && s.count <= 16) { return "«\(flat)»" }
+    return maskText(s)
+}
+
+func describe(_ el: AXUIElement, inList: Bool) -> String {
+    let v = axMulti(el, ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXIdentifier", "AXValue", "AXPosition", "AXSize"])
+    let role = (v[0] as? String) ?? "?"
+    let priv = inList || !kPublicRoles.contains(role)
+    var s = role
+    if let sub = v[1] as? String, !sub.isEmpty { s += "(\(sub))" }
+    if let t = v[2] as? String, !t.isEmpty { s += " title=" + shown(t, private: priv) }
+    if let d = v[3] as? String, !d.isEmpty { s += " desc=" + shown(d, private: priv) }
+    if let id = v[4] as? String, !id.isEmpty { s += " id=«\(id)»" }
+    if let val = v[5] {
+        if let str = val as? String {
+            if !str.isEmpty { s += " value=" + shown(str, private: true) }
+        } else if let num = val as? NSNumber {
+            s += " value=\(num)"
+        } else {
+            s += " value=<非文本>"
+        }
+    }
+    let n = axChildCount(el)
+    if n > 0 { s += " children=\(n)" }
+    s += " " + fmtRect(rectFrom(v[6], v[7]))
+    return s
+}
+
+func dumpTree(_ el: AXUIElement, indent: Int, depth: Int, maxDepth: Int, label: String) {
+    print(String(repeating: " ", count: indent) + label + describe(el, inList: true))
+    if depth >= maxDepth { return }
+    let kids = axChildren(el)
+    for (i, k) in kids.enumerated() {
+        if i >= 12 {
+            print(String(repeating: " ", count: indent + 2) + "… 还有 \(kids.count - 12) 个子元素")
+            break
+        }
+        dumpTree(k, indent: indent + 2, depth: depth + 1, maxDepth: maxDepth, label: "└ ")
+    }
+}
+
+func describeValue(_ v: AnyObject?) -> String {
+    guard let v = v else { return "nil" }
+    if let s = v as? String { return s.isEmpty ? "\"\"" : shown(s, private: true) }
+    if let n = v as? NSNumber { return "\(n)" }
+    if CFGetTypeID(v) == AXValueGetTypeID() {
+        let av = v as! AXValue
+        switch AXValueGetType(av) {
+        case .cgPoint:
+            var p = CGPoint.zero
+            AXValueGetValue(av, .cgPoint, &p)
+            return "point(\(Int(p.x)),\(Int(p.y)))"
+        case .cgSize:
+            var s = CGSize.zero
+            AXValueGetValue(av, .cgSize, &s)
+            return "size(\(Int(s.width))×\(Int(s.height)))"
+        case .cgRect:
+            var r = CGRect.zero
+            AXValueGetValue(av, .cgRect, &r)
+            return "rect(\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))×\(Int(r.height)))"
+        case .cfRange:
+            var r = CFRange()
+            AXValueGetValue(av, .cfRange, &r)
+            return "range(\(r.location),\(r.length))"
+        default:
+            return "<AXValue>"
+        }
+    }
+    if CFGetTypeID(v) == AXUIElementGetTypeID() { return "<元素 " + (axStr(v as! AXUIElement, "AXRole") ?? "?") + ">" }
+    if let arr = v as? [AnyObject] { return "<数组 \(arr.count) 项>" }
+    return "<其他>"
+}
+
+/// probe --list-index N：列出某个列表的全部子元素，并打印最后几行的全部属性。
+func dumpListDetail(_ i: Int, _ l: ListInfo, attrRows: Int) {
+    let kids = axChildren(l.el)
+    print("== 列表 " + describeList(i, l))
+    for (j, k) in kids.enumerated() { print("  [\(j)] " + describe(k, inList: true)) }
+    var done = 0
+    for (j, k) in Array(kids.enumerated()).reversed() where done < attrRows {
+        if (axStr(k, "AXIdentifier") ?? "") == "virtual_cell" { continue }
+        done += 1
+        print("  ── 行 [\(j)] 的全部属性")
+        for name in axNames(k) where name != "AXParent" && name != "AXWindow" {
+            print("     \(name) = " + describeValue(axCopy(k, name)))
+        }
+        var pnames: CFArray?
+        if AXUIElementCopyParameterizedAttributeNames(k, &pnames) == .success, let arr = pnames as? [String], !arr.isEmpty {
+            print("     参数化属性: " + arr.joined(separator: ", "))
+        }
+        let acts = axNames(k, actions: true)
+        if !acts.isEmpty { print("     动作: " + acts.joined(separator: ", ")) }
+    }
+}
+
+func runProbe(_ args: Args) -> Int32 {
+    gShowText = args.flags.contains("show-text")
+    guard ensureTrusted(prompt: true) else {
+        printPermissionHelp()
+        return 2
+    }
+    guard let (app, appEl) = findWeChat() else {
+        print("✗ 没有找到正在运行的微信（bundle id \(kWeChatBundleID)）。")
+        return 1
+    }
+    if let title = args.opts["press"] ?? args.opts["click"] {
+        bringToFront(app, appEl)
+        usleep(500_000)
+        guard let btn = findElement(appEl, role: "AXButton", title: title) else {
+            print("✗ 没找到标题为「\(title)」的按钮。")
+            return 1
+        }
+        let ok = args.opts["click"] != nil ? clickCenter(btn) : press(btn)
+        print("点击按钮「\(title)」：" + (ok ? "已点击" : "失败"))
+        usleep(1_500_000)
+    }
+    if args.flags.contains("visual") {
+        return runVisualProbe(app, appEl)
+    }
+    if let idx = args.int("list-index") {
+        let lists = surveyLists(appEl)
+        guard lists.indices.contains(idx) else {
+            print("✗ 没有编号为 \(idx) 的列表（共 \(lists.count) 个）。")
+            return 1
+        }
+        dumpListDetail(idx, lists[idx], attrRows: args.int("depth") ?? 3)
+        return 0
+    }
+    if args.flags.contains("enhance") {
+        let e1 = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        let e2 = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        print("已尝试开启增强辅助功能：AXEnhancedUserInterface=\(e1.rawValue) AXManualAccessibility=\(e2.rawValue)")
+        usleep(500_000)
+    }
+    let windows = axWindows(appEl)
+    print("== 微信 pid=\(app.processIdentifier)，窗口 \(windows.count) 个" + (gShowText ? "（显示原文）" : "（文本已脱敏，只显示形状和长度）"))
+    for (i, w) in windows.enumerated() {
+        let isMain = (axCopy(w, "AXMain") as? Bool) == true ? " [主窗口]" : ""
+        print("  [w\(i)] " + describe(w, inList: false) + isMain)
+    }
+
+    let maxDepth = args.int("depth") ?? 40
+    let maxNodes = args.int("max-nodes") ?? 30000
+    var nodes = 0
+    var roleCount: [String: Int] = [:]
+    var containers: [(el: AXUIElement, role: String, depth: Int, path: String)] = []
+    var chrome: [String] = []
+    let chromeRoles: Set<String> = ["AXButton", "AXMenuButton", "AXPopUpButton", "AXRadioButton", "AXCheckBox",
+                                    "AXTextField", "AXTextArea", "AXToolbar", "AXTabGroup"]
+
+    func walk(_ el: AXUIElement, _ depth: Int, _ path: String, _ inList: Bool) {
+        if nodes >= maxNodes || depth > maxDepth { return }
+        nodes += 1
+        let role = axStr(el, "AXRole") ?? "?"
+        roleCount[role, default: 0] += 1
+        let p = path.isEmpty ? role : path + ">" + role
+        if kListRoles.contains(role) || role == "AXScrollArea" {
+            containers.append((el, role, depth, p))
+        }
+        if !inList, chrome.count < 150 {
+            let hasId = !(axStr(el, "AXIdentifier") ?? "").isEmpty
+            if chromeRoles.contains(role) || (role == "AXStaticText" && hasId) {
+                chrome.append("  d\(depth) " + describe(el, inList: false))
+            }
+        }
+        let kids = axChildren(el)
+        if kListRoles.contains(role) {
+            for i in sampleIndexes(kids.count, head: 2, tail: 2) { walk(kids[i], depth + 1, p, true) }
+        } else {
+            for k in kids { walk(k, depth + 1, p, inList) }
+        }
+    }
+    for w in windows { walk(w, 0, "", false) }
+
+    print("\n== 角色统计（遍历了 \(nodes) 个节点，列表内部只抽样）")
+    print("  " + roleCount.sorted { $0.value > $1.value }.map { "\($0.key)×\($0.value)" }.joined(separator: "  "))
+    if nodes < 30 {
+        printHiddenHelp()
+    }
+
+    print("\n== 列表外的控件（按钮 / 输入框 / 带标识符的文本）")
+    for line in chrome { print(line) }
+
+    print("\n== 容器（列表 / 表格 / 滚动区）")
+    for c in containers {
+        print("  d\(c.depth) " + describe(c.el, inList: false))
+        print("       路径: " + c.path)
+    }
+
+    let lists = surveyLists(appEl)
+    print("\n== 列表编号（export 的 --list-index 用这个编号）")
+    for (i, l) in lists.enumerated() { print("  " + describeList(i, l)) }
+
+    for (i, l) in lists.enumerated() {
+        let kids = axChildren(l.el)
+        print("\n── 列表 #\(i) 的子元素样例（共 \(kids.count) 个）")
+        print("   属性: " + axNames(l.el).joined(separator: ", "))
+        let acts = axNames(l.el, actions: true)
+        if !acts.isEmpty { print("   动作: " + acts.joined(separator: ", ")) }
+        let vis = axChildren(l.el, "AXVisibleChildren")
+        if !vis.isEmpty { print("   AXVisibleChildren: \(vis.count) 个") }
+        if kids.isEmpty { continue }
+        print("   首个子元素的属性: " + axNames(kids[0]).joined(separator: ", "))
+        for idx in sampleIndexes(kids.count, head: 3, tail: 6) {
+            dumpTree(kids[idx], indent: 4, depth: 0, maxDepth: 4, label: "[\(idx)] ")
+        }
+    }
+    return 0
+}
+
+// MARK: - export：滚动采集并导出
+
+var gInterrupted: sig_atomic_t = 0
+
+/// 发一个滚轮事件。用像素单位：实测微信 4.2.1 对「行」单位的事件每次固定只滚 90 点（与滚动量无关），
+/// 而像素单位的滚动距离大致等于给定值（略多几十点），可以一步滚大半屏。
+func postScroll(at p: CGPoint, pixels: Int) {
+    guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                           wheel1: Int32(pixels), wheel2: 0, wheel3: 0) else { return }
+    ev.location = p
+    ev.post(tap: .cghidEventTap)
+}
+
+/// 读取列表当前暴露的消息行，按屏幕从上到下排列。跳过零尺寸的占位行（virtual_cell）。
+func readRows(_ list: AXUIElement) -> [Row] {
+    var rows: [Row] = []
+    for child in axChildren(list) {
+        let v = axMulti(child, ["AXIdentifier", "AXTitle", "AXValue", "AXPosition", "AXSize"])
+        if (v[0] as? String) == "virtual_cell" { continue }
+        guard let frame = rectFrom(v[3], v[4]), frame.width >= 1, frame.height >= 1 else { continue }
+        var text = (v[1] as? String) ?? ""
+        if text.isEmpty { text = (v[2] as? String) ?? "" }
+        rows.append(Row(text: text, frame: frame))
+    }
+    return rows.enumerated().sorted { a, b in
+        let ya = a.element.frame!.minY
+        let yb = b.element.frame!.minY
+        return ya != yb ? ya < yb : a.offset < b.offset
+    }.map { $0.element }
+}
+
+func chronological(_ rows: [Row], _ source: SourceProfile) -> [Row] {
+    return source.newestFirst ? Array(rows.reversed()) : rows
+}
+
+/// 判断滚轮方向：返回的符号乘以滚动量，就是「往更早的消息」滚动。
+func detectOlderSign(_ list: AXUIElement, center: CGPoint, newestFirst: Bool) -> Int {
+    func displacement(_ a: [Row], _ b: [Row]) -> CGFloat? {
+        for r in a {
+            guard let fa = r.frame, a.filter({ $0 == r }).count == 1 else { continue }
+            let hits = b.filter { $0 == r }
+            if hits.count == 1, let fb = hits[0].frame { return fb.minY - fa.minY }
+        }
+        return nil
+    }
+    // 往更早的方向滚动时：旧→新的列表里行向下移（y 变大），新→旧的列表里行向上移（y 变小）
+    let want: CGFloat = newestFirst ? -1 : 1
+    let before = readRows(list)
+    postScroll(at: center, pixels: 40)
+    usleep(350_000)
+    if let d = displacement(before, readRows(list)), abs(d) > 1 {
+        postScroll(at: center, pixels: -40)
+        usleep(350_000)
+        return d * want > 0 ? 1 : -1
+    }
+    postScroll(at: center, pixels: -40)
+    usleep(350_000)
+    if let d = displacement(before, readRows(list)), abs(d) > 1 {
+        postScroll(at: center, pixels: 40)
+        usleep(350_000)
+        return d * want > 0 ? -1 : 1
+    }
+    return newestFirst ? -1 : 1
+}
+
+func scrollToNewest(_ list: AXUIElement, center: CGPoint, olderSign: Int, newestFirst: Bool) {
+    var last: String?
+    var stable = 0
+    for _ in 0..<3000 {
+        postScroll(at: center, pixels: -olderSign * 400)
+        usleep(80_000)
+        let rows = readRows(list)
+        let cur = newestFirst ? rows.first?.text : rows.last?.text
+        if cur == last {
+            stable += 1
+            if stable >= 4 { break }
+        } else {
+            stable = 0
+            last = cur
+        }
+    }
+    usleep(400_000)
+}
+
+/// 在列表范围内找一个确实落在该列表上的点（没被别的窗口挡住），滚轮事件发到这里。
+/// 例如「聊天记录」窗口浮在主窗口上方时，主窗口消息列表的中心点是被挡住的。
+func pickScrollPoint(list: AXUIElement, frame: CGRect) -> CGPoint? {
+    let system = AXUIElementCreateSystemWide()
+    for fy in [0.5, 0.25, 0.75, 0.1, 0.9] as [CGFloat] {
+        for fx in [0.5, 0.8, 0.2, 0.92, 0.08] as [CGFloat] {
+            let p = CGPoint(x: frame.minX + frame.width * fx, y: frame.minY + frame.height * fy)
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(system, Float(p.x), Float(p.y), &hit) == .success, let el = hit else { continue }
+            if CFEqual(el, list) { return p }
+            if let parent = axCopy(el, "AXParent"), CFGetTypeID(parent) == AXUIElementGetTypeID(),
+               CFEqual(parent as! AXUIElement, list) {
+                return p
+            }
+        }
+    }
+    return nil
+}
+
+func findList(_ appEl: AXUIElement, id: String) -> ListInfo? {
+    return surveyLists(appEl).first { $0.ident == id }
+}
+
+/// 找到当前会话的「聊天记录」窗口里的列表；窗口没开就点主窗口右上角的「聊天记录」按钮。
+func openHistoryList(_ appEl: AXUIElement) -> ListInfo? {
+    if let l = findList(appEl, id: kHistorySource.listID) { return l }
+    for title in ["聊天记录", "Chat History"] {
+        guard let btn = findElement(appEl, role: "AXButton", title: title) else { continue }
+        _ = clickCenter(btn)   // 这个按钮对 AXPress 没有反应，只能模拟鼠标点击
+        for _ in 0..<20 {
+            usleep(200_000)
+            if let l = findList(appEl, id: kHistorySource.listID) { return l }
+        }
+    }
+    return nil
+}
+
+func detectChatName(_ appEl: AXUIElement) -> String? {
+    var found: String?
+    var nodes = 0
+    func walk(_ el: AXUIElement, _ depth: Int) {
+        if found != nil || nodes > 5000 || depth > 30 { return }
+        nodes += 1
+        let v = axMulti(el, ["AXRole", "AXIdentifier", "AXValue", "AXTitle"])
+        let role = (v[0] as? String) ?? ""
+        let ident = (v[1] as? String) ?? ""
+        if role == "AXStaticText", ident == "current_chat_name_label" || ident == "big_title_line_h_view" {
+            if let s = (v[2] as? String) ?? (v[3] as? String), !s.isEmpty {
+                found = s
+                return
+            }
+        }
+        if kListRoles.contains(role) { return }
+        for c in axChildren(el) { walk(c, depth + 1) }
+    }
+    for w in axWindows(appEl) { walk(w, 0) }
+    return found
+}
+
+func writePartial(_ rows: [Row], to path: String) {
+    let lines = rows.map { "{\"sender_name\": \(jsonString($0.senderName)), \"text\": \(jsonString($0.text))}" }
+    try? (lines.joined(separator: "\n") + "\n").write(toFile: path, atomically: true, encoding: .utf8)
+}
+
+/// 「从当前位置开始」的导出只是一段，文件名带上时刻，免得盖掉同一天已经导出的那一份。
+func partSuffix(_ args: Args, now: Date) -> String {
+    guard args.flags.contains("from-current") else { return "" }
+    let f = DateFormatter()
+    f.dateFormat = "HHmmss"
+    return "_part-" + f.string(from: now)
+}
+
+func runExport(_ args: Args) -> Int32 {
+    guard ensureTrusted(prompt: true) else {
+        printPermissionHelp()
+        return 2
+    }
+    // 导出要靠截图（截图识别模式的全部内容、直接读界面时的发送人），期间不让屏幕因为没人操作而熄灭或进屏保
+    let awake = ProcessInfo.processInfo.beginActivity(options: [.idleDisplaySleepDisabled, .userInitiated], reason: "exporting chat history")
+    defer { ProcessInfo.processInfo.endActivity(awake) }
+    guard let (app, appEl) = findWeChat() else {
+        print("✗ 没有找到正在运行的微信。")
+        return 1
+    }
+    let source = args.opts["source"] == "main" ? kMainSource : kHistorySource
+    bringToFront(app, appEl)
+    usleep(600_000)
+    let hidden = interfaceHidden(appEl)
+    if hidden || args.opts["source"] == "ocr" {
+        if hidden { print("微信没有向辅助功能接口开放界面内容，改用截图识别模式。") }
+        return runExportOCR(args, app: app, appEl: appEl, hidden: hidden)
+    }
+
+    var picked: ListInfo?
+    if let idx = args.int("list-index") {
+        let lists = surveyLists(appEl)
+        picked = lists.indices.contains(idx) ? lists[idx] : nil
+    } else if let id = args.opts["list-id"] {
+        picked = findList(appEl, id: id)
+    } else if source.name == "history" {
+        picked = openHistoryList(appEl)
+    } else {
+        picked = findList(appEl, id: source.listID)
+    }
+    guard let info = picked else {
+        print("✗ 没找到消息列表。请先在微信主窗口打开要导出的会话。当前窗口里的列表：")
+        for (i, l) in surveyLists(appEl).enumerated() { print("  " + describeList(i, l)) }
+        return 1
+    }
+    let list = info.el
+
+    var windowTitle = ""
+    if let w = axCopy(list, "AXWindow"), CFGetTypeID(w) == AXUIElementGetTypeID() {
+        let win = w as! AXUIElement
+        AXUIElementPerformAction(win, "AXRaise" as CFString)
+        windowTitle = axStr(win, "AXTitle") ?? ""
+        usleep(400_000)
+    }
+    guard let lf = axFrame(list), lf.width > 10, lf.height > 10 else {
+        print("✗ 读不到消息列表的位置。")
+        return 1
+    }
+    guard let center = pickScrollPoint(list: list, frame: lf) else {
+        print("✗ 消息列表被其他窗口完全挡住了，请把挡在上面的窗口挪开后重试。")
+        return 1
+    }
+    let cal = Calendar.current
+    let now = Date()
+
+    var chatName = args.opts["name"] ?? ""
+    if chatName.isEmpty, source.name == "history", let m = regexFirst("[\"“「](.+)[\"”」]", windowTitle) {
+        chatName = m.groups[1]
+    }
+    if chatName.isEmpty { chatName = detectChatName(appEl) ?? "chat" }
+
+    let outDir = args.opts["out"] ?? "output"
+    let maxMessages = args.int("max-messages")
+    var sinceDate: Date?
+    if let s = args.opts["since"] {
+        guard let p = parseTimeLabel(s, now: now, calendar: cal) else {
+            print("✗ --since 的日期格式应为 yyyy-MM-dd")
+            return 1
+        }
+        sinceDate = p.date
+    }
+    // 每一步滚动的距离（点）。从小半屏起步，按相邻两屏的重叠情况自动调整，最多大半屏
+    let minStep = 20
+    var step = max(minStep, args.int("step") ?? Int(lf.height * 0.3))
+    let maxStep = max(step, args.int("max-step") ?? Int(lf.height * 0.7))
+    let delay = useconds_t(max(0.03, args.double("delay") ?? 0.15) * 1_000_000)
+    let idleLimit = max(3, args.int("idle-limit") ?? 15)
+
+    try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+    let base = outDir + "/" + sanitizeFileName(chatName) + partSuffix(args, now: now)
+    let partialPath = base + ".partial.jsonl"
+
+    // 发送人识别：靠截图识别「聊天记录」窗口每行的昵称，需要屏幕录制权限
+    var resolver: SenderResolver?
+    if source.name == "history" && !args.flags.contains("no-sender") {
+        if CGPreflightScreenCaptureAccess() {
+            resolver = SenderResolver()
+        } else {
+            print("提示：没有「屏幕录制」权限，无法识别发送人，sender 将全部为 unknown。")
+        }
+    }
+    let ownName = args.opts["me-name"] ?? detectOwnNickname(appEl)
+
+    print("会话：\(chatName)")
+    print("数据来源：" + (source.name == "history" ? "「聊天记录」窗口（逐条精确时间）" : "主聊天窗口（时间为近似值）"))
+    print("发送人识别：" + (resolver != nil ? "开启（自己的昵称：\(ownName ?? "未知，可用 --me-name 指定")）" : "关闭"))
+    print("3 秒后开始。导出期间请不要动鼠标、键盘和微信窗口；按 Ctrl+C 可提前结束并保存已采集部分。")
+    sleep(3)
+    signal(SIGINT) { _ in gInterrupted = 1 }
+
+    CGWarpMouseCursorPosition(center)
+    usleep(200_000)
+    let olderSign = detectOlderSign(list, center: center, newestFirst: source.newestFirst)
+    if !args.flags.contains("from-current") {
+        scrollToNewest(list, center: center, olderSign: olderSign, newestFirst: source.newestFirst)
+    }
+
+    /// 读取当前可见的行（旧→新）；开启发送人识别时，同时截一张与这些行位置对应的图。
+    func snapshot() -> (rows: [Row], cap: Capture?) {
+        if resolver != nil, let s = stableCapture(list, listFrame: lf) {
+            return (chronological(s.rows, source), s.cap)
+        }
+        return (chronological(readRows(list), source), nil)
+    }
+
+    let firstSnap = snapshot()
+    var acc = firstSnap.rows
+    if acc.isEmpty {
+        print("✗ 消息列表里没有读到任何内容。可运行 probe 查看结构。")
+        return 1
+    }
+
+    /// 给当前可见、还没识别过发送人的行做识别。vis[k] 对应 acc[offset + k]，k < count。
+    func resolveSenders(_ vis: [Row], _ cap: Capture?, offset: Int, count: Int) {
+        guard let rs = resolver, let cap = cap else { return }
+        for k in 0..<count where !acc[offset + k].senderSeen && !acc[offset + k].isGap {
+            guard let f = vis[k].frame, let name = rs.resolve(cap, rowFrame: f, listFrame: lf) else { continue }
+            acc[offset + k].senderName = name
+            acc[offset + k].senderSeen = true
+        }
+    }
+    resolveSenders(firstSnap.rows, firstSnap.cap, offset: 0, count: acc.count)
+
+    var idle = 0
+    var gaps = 0
+    var retries = 0
+    var emptyReads = 0
+    var jumps = 0
+    var steps = 0
+    var rewinds = 0
+    var holdGrowth = 0
+    var complete = false
+    var stopReason = ""
+    let started = Date()
+    var lastReport = Date()
+    var lastCheckpoint = Date()
+    // 识别发送人时每一行都要完整露过面，所以相邻两屏要留更多重叠
+    let growAbove = resolver != nil ? 0.8 : 0.75
+    let shrinkBelow = resolver != nil ? 0.5 : 0.4
+
+    while true {
+        if gInterrupted != 0 {
+            stopReason = "用户中断"
+            break
+        }
+        postScroll(at: center, pixels: olderSign * step)
+        steps += 1
+        usleep(delay + (idle > 3 ? 200_000 : 0))
+        let snap = snapshot()
+        let vis = snap.rows
+        if vis.isEmpty {
+            emptyReads += 1
+            if emptyReads > 8 {
+                stopReason = "消息列表读不到内容（窗口可能被关闭）"
+                break
+            }
+            usleep(300_000)
+            continue
+        }
+        emptyReads = 0
+        let before = acc.count
+        let r = mergeOlder(&acc, vis)
+        if r.gap {
+            if retries < 8 {
+                // 这一步滚得太多，和已采集的内容接不上：退回去，减小步长重试
+                postScroll(at: center, pixels: -olderSign * step)
+                usleep(delay + 250_000)
+                step = max(minStep, step / 2)
+                holdGrowth = 10
+                retries += 1
+                continue
+            }
+            acc.insert(Row(text: "", isGap: true), at: 0)
+            acc.insert(contentsOf: vis, at: 0)
+            resolveSenders(vis, snap.cap, offset: 0, count: vis.count)
+            gaps += 1
+            retries = 0
+            idle = 0
+            continue
+        }
+
+        let aligned = r.jumped ? r.overlap : vis.count
+        resolveSenders(vis, snap.cap, offset: r.offset, count: aligned)
+        if resolver != nil {
+            // 已经滚出视野、却还没识别发送人的行（它露面时顶部被列表边缘挡住了）：
+            // 小步往回滚，直到这些行重新完整露面并识别出来，然后减小步长继续
+            let beyond = r.offset + aligned
+            let end = min(acc.count, beyond + 40)
+            func missed() -> Bool {
+                return beyond < end && acc[beyond..<end].contains(where: { !$0.senderSeen && !$0.isGap })
+            }
+            if missed() {
+                let back = max(minStep, Int(lf.height * 0.3))
+                for _ in 0..<15 where missed() {
+                    postScroll(at: center, pixels: -olderSign * back)
+                    usleep(delay + 150_000)
+                    let s = snapshot()
+                    let m = mergeOlder(&acc, s.rows)
+                    if !m.gap { resolveSenders(s.rows, s.cap, offset: m.offset, count: m.jumped ? m.overlap : s.rows.count) }
+                }
+                // 往回滚了这么多还是不行：放弃这几行的发送人（导出结果里是 unknown）
+                for i in beyond..<end where !acc[i].isGap { acc[i].senderSeen = true }
+                rewinds += 1
+                step = max(minStep, step / 2)
+                holdGrowth = 10
+                continue
+            }
+        }
+
+        if r.jumped {
+            jumps += 1
+            if jumps > 2000 {
+                stopReason = "视图反复跳回已采集区域"
+                break
+            }
+        } else if r.added == 0 {
+            idle += 1
+            if idle >= idleLimit {
+                // 真到头时，最早那一行应当完整显示在列表范围内；如果它被列表边缘截断，说明滚动根本没生效
+                let oldest = vis.first?.frame
+                let clipped = oldest.map { source.newestFirst ? $0.maxY > lf.maxY + 2 : $0.minY < lf.minY - 2 } ?? false
+                complete = !clipped
+                stopReason = clipped ? "滚动没有生效，只采集到当前可见的部分（列表可能被挡住，或鼠标被移开了）" : "已到最早一条"
+                break
+            }
+        } else {
+            idle = 0
+            retries = 0
+            if holdGrowth > 0 { holdGrowth -= 1 }
+            let ratio = Double(r.overlap) / Double(vis.count)
+            if ratio > growAbove, step < maxStep, holdGrowth == 0 {
+                step = min(maxStep, step * 3 / 2)
+            } else if ratio < shrinkBelow, step > minStep {
+                step = max(minStep, step * 2 / 3)
+            }
+            if let since = sinceDate {
+                let reached = acc[0..<(acc.count - before)].contains { row in
+                    let t = source.inlineTime ? splitInlineTime(row.text, now: now, calendar: cal).time
+                                              : parseTimeLabel(row.text, now: now, calendar: cal)
+                    guard let p = t, p.hasTime else { return false }
+                    return p.date < since
+                }
+                if reached {
+                    stopReason = "已到 --since 指定的日期"
+                    break
+                }
+            }
+            if let m = maxMessages, acc.count >= m + 10 {
+                stopReason = "已达到 --max-messages"
+                break
+            }
+        }
+        if Date().timeIntervalSince(lastReport) > 2 {
+            lastReport = Date()
+            print("  已采集 \(acc.count) 行，步长 \(step)，用时 \(Int(Date().timeIntervalSince(started))) 秒")
+        }
+        if Date().timeIntervalSince(lastCheckpoint) > 20 {
+            lastCheckpoint = Date()
+            writePartial(acc, to: partialPath)
+        }
+    }
+
+    let msgs = buildMessages(rows: acc, source: source, now: now, calendar: cal,
+                             chatName: chatName, ownName: ownName)
+    var extra: [String] = []
+    if let rs = resolver {
+        if rewinds > 0 { extra.append("为补识别发送人往回滚动了 \(rewinds) 次") }
+        if rs.avatarFallbacks > 0 { extra.append("有 \(rs.avatarFallbacks) 行昵称识别不出文字，改按头像区分（记为「未识别昵称N」）") }
+    }
+    let stats = ExportStats(complete: complete, gaps: gaps, steps: steps, started: started, stopReason: stopReason,
+                            sourceLabel: "WeChat for Mac UI (Accessibility API), " + source.name, showSenders: resolver != nil, extra: extra)
+    return finishExport(msgs: msgs, stats: stats, chatName: chatName, base: base, now: now, calendar: cal,
+                        maxMessages: maxMessages, sinceDate: sinceDate, savePartial: { writePartial(acc, to: partialPath) })
+}
+
+/// 导出收尾：筛选、写文件、打印汇总。两种采集方式共用。
+struct ExportStats {
+    var complete: Bool
+    var gaps: Int
+    var steps: Int
+    var started: Date
+    var stopReason: String
+    var sourceLabel: String
+    var showSenders: Bool
+    var extra: [String] = []     // 追加在汇总后面的说明
+}
+
+func finishExport(msgs all: [Message], stats: ExportStats, chatName: String, base: String, now: Date, calendar cal: Calendar,
+                  maxMessages: Int?, sinceDate: Date?, savePartial: () -> Void) -> Int32 {
+    var msgs = all
+    if let since = sinceDate {
+        msgs = msgs.filter { $0.date == nil || $0.date! >= since }
+    }
+    if let m = maxMessages, msgs.count > m {
+        msgs = Array(msgs.suffix(m))
+    }
+    for i in msgs.indices { msgs[i].index = i + 1 }
+
+    let stamp: String = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd"
+        return f.string(from: now)
+    }()
+    let csvPath = "\(base)_\(stamp).csv"
+    let jsonPath = "\(base)_\(stamp).json"
+    let partialPath = base + ".partial.jsonl"
+    let meta: [(String, String)] = [
+        ("chat", jsonString(chatName)),
+        ("exported_at", jsonString(isoString(now, cal))),
+        ("source", jsonString(stats.sourceLabel)),
+        ("complete", stats.complete ? "true" : "false"),
+        ("gaps", String(stats.gaps)),
+        ("message_count", String(msgs.count)),
+    ]
+    do {
+        try renderCSV(msgs).write(toFile: csvPath, atomically: true, encoding: .utf8)
+        try renderJSON(msgs, meta: meta).write(toFile: jsonPath, atomically: true, encoding: .utf8)
+        try? FileManager.default.removeItem(atPath: partialPath)
+    } catch {
+        savePartial()
+        print("✗ 写入输出文件失败：\(error.localizedDescription)（已保存 \(partialPath)）")
+        return 1
+    }
+
+    // 汇总与自检
+    let dated = msgs.compactMap { $0.date }
+    var inversions = 0
+    for i in dated.indices.dropFirst() where dated[i] < dated[i - 1] { inversions += 1 }
+    let byType = Dictionary(grouping: msgs, by: { $0.type }).mapValues { $0.count }
+    let bySender = Dictionary(grouping: msgs, by: { $0.sender }).mapValues { $0.count }
+    func fmt(_ d: [String: Int]) -> String {
+        return d.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: "，")
+    }
+    print("\n结束：\(stats.stopReason)（滚动 \(stats.steps) 次，用时 \(Int(Date().timeIntervalSince(stats.started))) 秒）")
+    print("  消息 \(msgs.count) 条；类型：\(fmt(byType))；发送人：\(fmt(bySender))")
+    print("  带时间 \(dated.count) 条，时间逆序 \(inversions) 处，缺口 \(stats.gaps) 处")
+    if let first = msgs.first(where: { !$0.time.isEmpty }), let last = msgs.last(where: { !$0.time.isEmpty }) {
+        print("  时间范围：\(first.time) ～ \(last.time)")
+    }
+    if stats.showSenders {
+        let byName = Dictionary(grouping: msgs.filter { !$0.senderName.isEmpty }, by: { $0.senderName })
+        let names = byName.sorted { $0.value.count > $1.value.count }.map { "「\($0.key)」→ \($0.value[0].sender)，\($0.value.count) 条" }
+        print("  发送人昵称：" + (names.isEmpty ? "（没有识别到）" : names.prefix(30).joined(separator: "；")))
+        let unknown = msgs.filter { $0.sender == "unknown" }.count
+        if unknown > 0 { print("  ⚠ 有 \(unknown) 条消息没能识别发送人") }
+    }
+    for line in stats.extra { print("  " + line) }
+    print("  CSV : \(csvPath)")
+    print("  JSON: \(jsonPath)")
+    return stats.complete || maxMessages != nil || sinceDate != nil ? 0 : 3
+}
+
+/// 截图识别模式的导出：对「聊天记录」窗口一边滚动一边截图，用系统文字识别读出发送人、时间和正文。
+func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, hidden: Bool) -> Int32 {
+    guard CGPreflightScreenCaptureAccess() else {
+        print("✗ 截图识别模式需要「屏幕与系统音频录制」权限：系统设置 → 隐私与安全性 → 屏幕与系统音频录制，打开运行本脚本的终端 App 后重试。")
+        return 2
+    }
+    var found = findHistoryWindowOnScreen(pid: app.processIdentifier)
+    if found == nil && !hidden {
+        _ = openHistoryList(appEl)
+        usleep(900_000)
+        found = findHistoryWindowOnScreen(pid: app.processIdentifier)
+    }
+    guard var win = found else {
+        print("""
+        ✗ 没找到「聊天记录」窗口。
+          请在微信里打开要导出的会话，点开它的「聊天记录」窗口（聊天窗口右上角的图标），然后重新运行。
+        """)
+        return 1
+    }
+    for w in axWindows(appEl) where (axStr(w, "AXTitle") ?? "") == win.title {
+        AXUIElementPerformAction(w, "AXRaise" as CFString)
+    }
+    usleep(500_000)
+    win = findHistoryWindowOnScreen(pid: app.processIdentifier) ?? win
+    let listHeight = win.rect.height - kOcrListTop
+    guard listHeight >= 200 else {
+        print("✗ 「聊天记录」窗口太矮了，请把它拉高一些再重试。")
+        return 1
+    }
+    let inList = CGPoint(x: win.rect.midX, y: win.rect.minY + kOcrListTop + listHeight / 2)
+    let outside = CGPoint(x: win.rect.midX, y: win.rect.minY + 20)
+    guard topWindowID(at: inList) == win.id else {
+        print("✗ 「聊天记录」窗口被别的窗口挡住了，请把挡在上面的窗口挪开后重试。")
+        return 1
+    }
+
+    let cal = Calendar.current
+    let now = Date()
+    var chatName = args.opts["name"] ?? ""
+    if chatName.isEmpty, let m = regexFirst("[\"“「](.+)[\"”」]", win.title) { chatName = m.groups[1] }
+    if chatName.isEmpty { chatName = "chat" }
+    let outDir = args.opts["out"] ?? "output"
+    let maxMessages = args.int("max-messages")
+    var sinceDate: Date?
+    if let s = args.opts["since"] {
+        guard let p = parseTimeLabel(s, now: now, calendar: cal) else {
+            print("✗ --since 的日期格式应为 yyyy-MM-dd")
+            return 1
+        }
+        sinceDate = p.date
+    }
+    let delay = useconds_t(max(0.03, args.double("delay") ?? 0.15) * 1_000_000)
+    let idleLimit = max(3, args.int("idle-limit") ?? 8)
+    let ownName = args.opts["me-name"]
+    let stepCap = args.int("max-step").map { CGFloat($0) }   // 每一步最多滚动多少点（默认大半屏）
+    try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+    let base = outDir + "/" + sanitizeFileName(chatName) + partSuffix(args, now: now)
+    let partialPath = base + ".partial.jsonl"
+
+    print("会话：\(chatName)")
+    print("数据来源：「聊天记录」窗口的截图 + 系统文字识别（正文可能有个别错字；夹在文字里的表情符号会丢失）")
+    print("自己的昵称：\(ownName ?? "未指定（单聊会自动判断；群聊请用 --me-name 指定）")")
+    print("3 秒后开始。导出期间请不要动鼠标、键盘和微信窗口；按 Ctrl+C 可提前结束并保存已采集部分。")
+    sleep(3)
+    signal(SIGINT) { _ in gInterrupted = 1 }
+
+    func moveMouse(_ p: CGPoint) {
+        CGWarpMouseCursorPosition(p)
+        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+    }
+    /// 滚动一下。鼠标悬停在列表上会让那一行多出一个按钮，所以滚完把鼠标移到标题栏再截图。
+    func scroll(_ px: Int) {
+        moveMouse(inList)
+        usleep(50_000)
+        postScroll(at: inList, pixels: px)
+        usleep(delay)
+        moveMouse(outside)
+        usleep(110_000)
+    }
+    var bg = (255, 255, 255)
+    var bgKnown = false
+    /// 截一张稳定的图：连续两张一样才算稳定；一直在变的像素行（动图）标记出来，比对时跳过。
+    func grab() -> (Capture, FrameScan)? {
+        var last: (Capture, FrameScan)?
+        var diffs: [[Int]] = []
+        for _ in 0..<6 {
+            guard let cap = captureWindow(win) else { break }
+            let top = Int(kOcrListTop * cap.scale)
+            if !bgKnown {
+                bg = exactBackground(cap.bitmap, top: top)
+                bgKnown = true
+            }
+            let s = scanFrame(cap.bitmap, top: top, x0: Int(kOcrAvatarLeft * cap.scale), x1: cap.bitmap.width - Int(kOcrRightInset * cap.scale),
+                              avatarX: Int(kOcrAvatarLeft * cap.scale)..<Int(kOcrAvatarRight * cap.scale), bg: bg)
+            if let l = last, l.1.height == s.height {
+                var d: [Int] = []
+                for y in 0..<s.height where l.1.sig[y] != s.sig[y] { d.append(y) }
+                if d.isEmpty { return (cap, s) }
+                diffs.append(d)
+            }
+            last = (cap, s)
+            usleep(110_000)
+        }
+        guard let l = last else { return nil }
+        var s = l.1
+        for d in diffs.suffix(2) {
+            for y in d {
+                for k in max(0, y - 2)...min(s.height - 1, y + 2) { s.volatile[k] = true }
+            }
+        }
+        return (l.0, s)
+    }
+
+    moveMouse(outside)
+    usleep(300_000)
+    guard var (cap, scan) = grab() else {
+        print("✗ 截图失败。请确认已给终端 App 打开「屏幕与系统音频录制」权限。")
+        return 1
+    }
+    if cap.scale < 1.5 {
+        print("提示：「聊天记录」窗口所在的屏幕不是高分屏，文字识别的准确率会下降。建议把窗口拖到内建显示屏上再导出。")
+    }
+    let scale = cap.scale
+    func expectedShift(_ req: Int) -> Int {
+        let pt = req >= 100 ? req + 50 : req * 3 / 2
+        return Int(CGFloat(pt) * scale)
+    }
+
+    // 判断滚轮方向：先假设负值是往更早的方向
+    var olderSign = -1
+    var single = false
+    scroll(-80)
+    if let (c, s) = grab(), let m = registerShift(prev: scan, cur: s, expected: nil), m.shift != 0 {
+        olderSign = m.shift > 0 ? -1 : 1
+        cap = c
+        scan = s
+    } else {
+        scroll(80)
+        if let (c, s) = grab(), let m = registerShift(prev: scan, cur: s, expected: nil), m.shift != 0 {
+            olderSign = m.shift > 0 ? 1 : -1
+            cap = c
+            scan = s
+        } else {
+            single = true   // 两个方向都滚不动：整个列表只有一屏
+        }
+    }
+    // 回到最新一条（列表顶部）
+    if !args.flags.contains("from-current") && !single {
+        var still = 0
+        for _ in 0..<4000 {
+            if gInterrupted != 0 { break }
+            moveMouse(inList)
+            usleep(40_000)
+            for _ in 0..<4 {
+                postScroll(at: inList, pixels: -olderSign * 500)
+                usleep(40_000)
+            }
+            usleep(delay)
+            moveMouse(outside)
+            usleep(110_000)
+            guard let (c, s) = grab() else { break }
+            let unchanged = s.sig == scan.sig
+            cap = c
+            scan = s
+            if unchanged {
+                still += 1
+                if still >= 2 { break }
+            } else {
+                still = 0
+            }
+        }
+    }
+
+    let col = OcrCollector(scale: scale, width: win.rect.width)
+    col.ingest(cap, scan, bg: bg, final: false)
+    let dateLeft = win.rect.width - kOcrDateWidth
+    var oldest: Date?
+    var seenLines = 0
+    func trackDates() {
+        for l in col.lines[seenLines...] where l.x0 >= dateLeft {
+            if let d = parseOcrDate(l.text, calendar: cal), oldest == nil || d < oldest! { oldest = d }
+        }
+        seenLines = col.lines.count
+    }
+    trackDates()
+
+    func composeAll(dropLast: Bool) -> [ComposedRow] {
+        var rows = splitRows(lines: col.lines, avatars: col.avatars, blobs: col.blobs, gapsAt: col.gapsAt,
+                             width: win.rect.width, docEnd: CGFloat(col.committedPx) / scale)
+        if dropLast, !rows.isEmpty { rows.removeLast() }   // 最下面那条可能还没露全
+        var wrapEdge = win.rect.width - kOcrWrapMargin
+        for r in rows {
+            for l in r.lines where l.x0 < kOcrContentLeft + 14 && l.x1 > wrapEdge && l.x1 < win.rect.width - 60 { wrapEdge = l.x1 }
+        }
+        return rows.map { composeOcrRow($0, wrapEdge: wrapEdge, calendar: cal) }.reversed()
+    }
+    func savePartial() {
+        let rows = composeAll(dropLast: true)
+        let lines = rows.map { r -> String in
+            let t = r.date.map { isoString($0, cal) } ?? ""
+            return "{\"sender_name\": \(jsonString(r.name)), \"time\": \(jsonString(t)), \"content\": \(jsonString(r.content))}"
+        }
+        try? (lines.joined(separator: "\n") + "\n").write(toFile: partialPath, atomically: true, encoding: .utf8)
+    }
+
+    var idle = 0
+    var steps = 0
+    var failures = 0
+    var lowMatches = 0
+    var shrink: CGFloat = 1
+    var complete = false
+    var stopReason = ""
+    let started = Date()
+    var lastReport = Date()
+    var lastCheckpoint = Date()
+    let hPt = CGFloat(scan.height) / scale
+
+    while true {
+        if gInterrupted != 0 {
+            stopReason = "用户中断"
+            break
+        }
+        if single {
+            complete = true
+            stopReason = "列表只有一屏"
+            break
+        }
+        if let m = maxMessages, col.avatars.count >= m + 2 {
+            stopReason = "已达到 --max-messages"
+            break
+        }
+        if let s = sinceDate, let o = oldest, o < s {
+            stopReason = "已到 --since 指定的日期"
+            break
+        }
+        guard topWindowID(at: inList) == win.id else {
+            stopReason = "「聊天记录」窗口被挡住或被关闭"
+            break
+        }
+        // 每一步最多滚大半屏，并且保证上一帧取到的位置还留在画面里
+        var target = max(40, min(hPt * 0.7, CGFloat(col.lastCutLocal) / scale - 30, hPt - 120) * shrink)
+        if let cap = stepCap { target = max(40, min(target, cap)) }
+        var req = max(20, Int(target) - 50)
+        if idle > 0 { req = max(20, req - 37 * idle) }   // 没动的时候换个步长再试，避免周期性内容恰好滚了整数个周期
+        scroll(olderSign * req)
+        steps += 1
+        guard var (c2, s2) = grab() else {
+            stopReason = "截图失败"
+            break
+        }
+        var m = registerShift(prev: scan, cur: s2, expected: expectedShift(req))
+        if m == nil {
+            usleep(500_000)
+            if let g = grab() {
+                (c2, s2) = g
+                m = registerShift(prev: scan, cur: s2, expected: expectedShift(req))
+            }
+        }
+        guard let match = m else {
+            failures += 1
+            if failures <= 3 {
+                // 和上一帧接不上：退回去，下一步滚得短一些（重叠多了更容易接上）
+                scroll(-olderSign * req)
+                if let (c3, s3) = grab(), let back = registerShift(prev: scan, cur: s3, expected: 0) {
+                    col.docTopPx += back.shift
+                    cap = c3
+                    scan = s3
+                    shrink = max(0.2, shrink * 0.5)
+                    continue
+                }
+            }
+            // 实在接不上：记一个缺口，从当前画面重新开始
+            guard let (c4, s4) = grab() else {
+                stopReason = "截图失败"
+                break
+            }
+            col.restartAfterGap(s4)
+            cap = c4
+            scan = s4
+            col.ingest(cap, scan, bg: bg, final: false)
+            trackDates()
+            failures = 0
+            shrink = 1
+            idle = 0
+            continue
+        }
+        if match.shift == 0 {
+            idle += 1
+            if idle >= idleLimit {
+                complete = true
+                stopReason = "已到最早一条"
+                break
+            }
+            usleep(useconds_t(min(1_500_000, 200_000 * idle)))
+            continue
+        }
+        if match.ratio < 0.9 { lowMatches += 1 }
+        idle = 0
+        failures = 0
+        shrink = min(1, shrink * 1.5)
+        col.docTopPx += match.shift
+        cap = c2
+        scan = s2
+        col.ingest(cap, scan, bg: bg, final: false)
+        trackDates()
+        if Date().timeIntervalSince(lastReport) > 3 {
+            lastReport = Date()
+            let oldestText = oldest.map { String(isoString($0, cal).prefix(10)) } ?? "?"
+            print("  已采集约 \(col.avatars.count) 条，最早到 \(oldestText)，用时 \(Int(Date().timeIntervalSince(started))) 秒")
+        }
+        if Date().timeIntervalSince(lastCheckpoint) > 30 {
+            lastCheckpoint = Date()
+            savePartial()
+        }
+    }
+    if complete { col.ingest(cap, scan, bg: bg, final: true) }
+    moveMouse(outside)
+
+    let rows = composeAll(dropLast: !complete)
+    let msgs = buildOcrMessages(rows, calendar: cal, chatName: chatName, ownName: ownName)
+    var extra: [String] = []
+    let noTime = rows.filter { $0.date == nil }.count
+    let unread = rows.filter { $0.unread }.count
+    let lowConf = rows.filter { $0.conf < 0.4 }.count
+    extra.append("文字识别：置信度偏低的消息 \(lowConf) 条（见 ocr_conf 列），含未识别内容的 \(unread) 条，没读出时间的 \(noTime) 条")
+    if col.rescued > 0 { extra.append("有 \(col.rescued) 处很短的文字在整幅识别时被漏掉，已放大后补识别") }
+    if lowMatches > 0 { extra.append("有 \(lowMatches) 步相邻两张截图的吻合度偏低（画面里有动图或正在加载的图片），已按位置接上") }
+    if args.flags.contains("debug-layout") {
+        for (i, r) in rows.enumerated() where r.unread || r.date == nil || r.conf < 0.4 || r.content.hasPrefix("[") {
+            let t = r.date.map { isoString($0, cal) } ?? "无时间"
+            print("    [\(i + 1)] \(t) conf=\(r.conf) \(maskText(r.content.replacingOccurrences(of: "\n", with: "⏎"), limit: 60))")
+        }
+    }
+    let stats = ExportStats(complete: complete, gaps: col.gapsAt.count, steps: steps, started: started, stopReason: stopReason,
+                            sourceLabel: "WeChat for Mac chat-history window (screenshots + OCR)", showSenders: true, extra: extra)
+    return finishExport(msgs: msgs, stats: stats, chatName: chatName, base: base, now: now, calendar: cal,
+                        maxMessages: maxMessages, sinceDate: sinceDate, savePartial: savePartial)
+}
+
+// MARK: - selftest：不依赖微信的逻辑自测
+
+func runSelftest() -> Int32 {
+    var checks = 0
+    var failures = 0
+    func check(_ cond: Bool, _ name: String) {
+        checks += 1
+        if !cond {
+            failures += 1
+            print("  ✗ " + name)
+        }
+    }
+
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+    var nc = DateComponents()
+    nc.year = 2026
+    nc.month = 12
+    nc.day = 9
+    nc.hour = 15
+    let now = cal.date(from: nc)!   // 2026-12-09 星期三 15:00
+    let fmt = DateFormatter()
+    fmt.locale = Locale(identifier: "en_US_POSIX")
+    fmt.timeZone = cal.timeZone
+    fmt.dateFormat = "yyyy-MM-dd HH:mm"
+    func t(_ label: String) -> String {
+        guard let p = parseTimeLabel(label, now: now, calendar: cal) else { return "nil" }
+        return fmt.string(from: p.date) + (p.hasTime ? "" : " (仅日期)")
+    }
+
+    // 时间标签
+    let timeCases: [(String, String)] = [
+        ("14:20", "2026-12-09 14:20"),
+        ("昨天 09:05", "2026-12-08 09:05"),
+        ("前天 23:59", "2026-12-07 23:59"),
+        ("星期一 18:30", "2026-12-07 18:30"),
+        ("星期三 08:00", "2026-12-02 08:00"),
+        ("周日 10:00", "2026-12-06 10:00"),
+        ("2025年3月2日 18:05", "2025-03-02 18:05"),
+        ("2026年12月9日 9:07", "2026-12-09 09:07"),
+        ("3月2日 下午6:05", "2026-03-02 18:05"),
+        ("12月25日 10:00", "2025-12-25 10:00"),
+        ("下午2:20", "2026-12-09 14:20"),
+        ("凌晨12:30", "2026-12-09 00:30"),
+        ("中午12:10", "2026-12-09 12:10"),
+        ("晚上11:45", "2026-12-09 23:45"),
+        ("2024/11/5 9:07", "2024-11-05 09:07"),
+        ("Yesterday 21:40", "2026-12-08 21:40"),
+        ("Monday 7:15 PM", "2026-12-07 19:15"),
+        ("2025年3月2日 星期日 18:05", "2025-03-02 18:05"),
+        ("2025-03-02", "2025-03-02 00:00 (仅日期)"),
+        ("明天 14:20 开会", "nil"),
+        ("好的", "nil"),
+        ("2月30日 10:00", "nil"),
+        ("25:00", "nil"),
+        ("14:20 见", "nil"),
+        ("", "nil"),
+    ]
+    for (label, want) in timeCases {
+        let got = t(label)
+        check(got == want, "时间标签「\(label)」应为 \(want)，实际 \(got)")
+    }
+
+    // 「内容 + 日期时间」拆分
+    func sp(_ title: String) -> String {
+        let r = splitInlineTime(title, now: now, calendar: cal)
+        return "[" + r.content + "] " + (r.time.map { fmt.string(from: $0.date) } ?? "nil")
+    }
+    let splitCases: [(String, String)] = [
+        ("好的 2026年12月9日 18:05", "[好的] 2026-12-09 18:05"),
+        ("第一行\n第二行 2025年3月2日 9:07", "[第一行\n第二行] 2025-03-02 09:07"),
+        ("2026年12月9日 18:05", "[] 2026-12-09 18:05"),
+        ("明天 14:20 开会 2026年12月9日 18:05", "[明天 14:20 开会] 2026-12-09 18:05"),
+        ("看 2025年1月1日 10:00 2026年12月9日 18:05", "[看 2025年1月1日 10:00] 2026-12-09 18:05"),
+        ("带空格 的 内容  2026年1月5日 08:00", "[带空格 的 内容] 2026-01-05 08:00"),
+        ("昨天聊过 昨天 18:05", "[昨天聊过] 2026-12-08 18:05"),
+        ("没有时间的行", "[没有时间的行] nil"),
+        ("我 18:05 到", "[我 18:05 到] nil"),
+        ("日期不合法 2026年13月40日 18:05", "[日期不合法 2026年13月40日 18:05] nil"),
+    ]
+    for (title, want) in splitCases {
+        let got = sp(title)
+        check(got == want, "拆分「\(title)」应为 \(want)，实际 \(got)")
+    }
+
+    // 拼接去重
+    var acc = ["d", "e", "f"]
+    check(mergeOlder(&acc, ["b", "c", "d", "e"]) == MergeOutcome(added: 2, overlap: 2, gap: false, jumped: false)
+          && acc == ["b", "c", "d", "e", "f"], "普通重叠")
+    check(mergeOlder(&acc, ["b", "c", "d"]) == MergeOutcome(added: 0, overlap: 3, gap: false, jumped: false)
+          && acc.count == 5, "整屏重叠不新增")
+    check(mergeOlder(&acc, ["x", "y"]) == MergeOutcome(added: 0, overlap: 0, gap: true, jumped: false)
+          && acc.count == 5, "零重叠报告缺口且不修改")
+    check(mergeOlder(&acc, ["d", "e"]) == MergeOutcome(added: 0, overlap: 2, gap: false, jumped: true, offset: 2)
+          && acc.count == 5, "视图跳到已采集范围内部")
+    check(mergeOlder(&acc, ["e", "f"]).jumped && acc.count == 5, "视图跳到已采集范围尾部")
+
+    var rep = ["好的", "好的", "在吗"]
+    check(mergeOlder(&rep, ["好的", "好的", "好的"]).added == 1 && rep == ["好的", "好的", "好的", "在吗"], "重复文本取最长重叠")
+    var rep2 = ["嗯", "a", "嗯", "b"]
+    check(mergeOlder(&rep2, ["z", "嗯", "a"]).added == 1 && rep2 == ["z", "嗯", "a", "嗯", "b"], "重复文本不错位")
+
+    var empty: [String] = []
+    check(mergeOlder(&empty, ["a", "b"]).added == 2 && empty == ["a", "b"], "首屏直接采纳")
+    check(mergeOlder(&empty, []) == MergeOutcome(added: 0, overlap: 0, gap: false, jumped: false), "空屏")
+    var short = ["c"]
+    check(mergeOlder(&short, ["a", "b", "c"]).added == 2 && short == ["a", "b", "c"], "新一屏比已采集内容长")
+
+    // 多屏模拟：一段含大量重复内容的「聊天」，按不同窗口大小和步长滚动后应完整还原。
+    // newestFirst 模拟「聊天记录」窗口：屏幕上是新→旧，读出来先反转再拼接。
+    let chat = (0..<400).map { i in i % 7 == 0 ? "好的" : (i % 11 == 0 ? "嗯" : "消息\(i)") }
+    for newestFirst in [false, true] {
+        let src = newestFirst ? kHistorySource : kMainSource
+        for (win, stride) in [(12, 5), (9, 8), (20, 1), (7, 3)] {
+            func screen(_ top: Int) -> [Row] {
+                let rows = chat[top..<(top + win)].map { Row(text: $0) }
+                return chronological(newestFirst ? Array(rows.reversed()) : rows, src)
+            }
+            var got: [Row] = []
+            var top = chat.count - win
+            _ = mergeOlder(&got, screen(top))
+            var ok = true
+            while top > 0 {
+                top = max(0, top - stride)
+                if mergeOlder(&got, screen(top)).gap { ok = false }
+            }
+            check(ok && got.map { $0.text } == chat, "多屏还原 \(src.name) 窗口\(win) 步长\(stride)")
+        }
+    }
+
+    // 昵称匹配与发送人映射
+    check(editDistance("kitten", "sitting") == 3 && editDistance("", "abc") == 3 && editDistance("同", "同") == 0, "编辑距离")
+    check(namesMatch("AliceZhao", "Alice Zhao") && namesMatch("🌸小花🌸", "小花") && namesMatch("AliceZha0", "AliceZhao")
+          && namesMatch("verylongna", "VeryLongNameOfGroup"), "昵称匹配：空格、表情、个别错字、截断")
+    check(!namesMatch("小明", "小红") && !namesMatch("abc", "abcd") && !namesMatch("", "x") && !namesMatch("🌸", "🌸"), "昵称匹配：短名字必须完全相等")
+    func cls(_ names: [String], _ chat: String, _ own: String?) -> String {
+        return classifySenders(names, chatName: chat, ownName: own).sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value.sender):\($0.value.name)" }.joined(separator: " ")
+    }
+    check(cls(["walker", "AliceZhao", "walker", ""], "AliceZhao", "walker") == "AliceZhao=other:AliceZhao walker=me:walker", "单聊：自己和对方")
+    check(cls(["Alice Zhao", "未识别昵称1"], "AliceZhao", nil) == "Alice Zhao=other:AliceZhao 未识别昵称1=me:未识别昵称1", "单聊：不知道自己的昵称，按排除法")
+    check(cls(["X", "张三"], "张三", "阿青") == "X=me:阿青 张三=other:张三", "单聊：自己的昵称没对上，按排除法")
+    check(cls(["甲", "乙", "阿青"], "家庭群", "阿青") == "乙=other:乙 甲=other:甲 阿青=me:阿青", "群聊：认出自己")
+    check(cls(["甲", "乙", "丙"], "家庭群", "阿青") == "丙=other:丙 乙=other:乙 甲=other:甲", "群聊：自己没发言或昵称对不上")
+    check(cls(["", ""], "张三", "阿青").isEmpty, "没有昵称")
+
+    // 行 → 消息：「聊天记录」窗口
+    let hrows = [
+        Row(text: "早 2026年12月8日 09:05", senderName: "张 三", senderSeen: true),
+        Row(text: "早啊, \"你\"好\n第二行 2026年12月8日 09:06", senderName: "阿青", senderSeen: true),
+        Row(text: "[图片] 2026年12月8日 09:07"),
+        Row(text: "2026年12月8日 09:08"),
+        Row(text: "", isGap: true),
+        Row(text: "你撤回了一条消息 2026年12月9日 10:00"),
+        Row(text: "没有时间的行"),
+        Row(text: "他撤回了一条消息 2026年12月9日 10:01", senderName: "阿青", senderSeen: true),
+    ]
+    let hm = buildMessages(rows: hrows, source: kHistorySource, now: now, calendar: cal, chatName: "张三", ownName: "阿青")
+    check(hm.count == 8 && hm.map { $0.index } == [1, 2, 3, 4, 5, 6, 7, 8], "history：每行一条消息，序号连续")
+    check(hm[0].content == "早" && hm[0].time == "2026-12-08T09:05:00+08:00" && hm[0].timeSource == "exact"
+          && hm[0].sender == "other" && hm[0].senderName == "张三" && hm[0].type == "text", "history：对方消息，昵称用会话名的准确写法")
+    check(hm[1].content == "早啊, \"你\"好\n第二行" && hm[1].sender == "me" && hm[1].senderName == "阿青", "history：自己消息，多行内容")
+    check(hm[2].type == "image" && hm[2].sender == "unknown" && hm[2].senderName.isEmpty, "history：图片占位与未知发送人")
+    check(hm[3].content == kNonTextPlaceholder && hm[3].type == "non_text" && hm[3].timeSource == "exact", "history：只有时间的行")
+    check(hm[4].type == "gap" && hm[4].time.isEmpty, "history：缺口标记")
+    check(hm[5].type == "system" && hm[5].sender == "system", "history：没有发送人的撤回提示算系统消息")
+    check(hm[6].content == "没有时间的行" && hm[6].time.isEmpty && hm[6].timeSource.isEmpty, "history：没有时间的行原样保留")
+    check(hm[7].type == "text" && hm[7].sender == "me", "history：有发送人的行不算系统消息")
+
+    // 行 → 消息：主聊天窗口
+    let mrows = [
+        Row(text: "昨天 09:05"),
+        Row(text: "早"),
+        Row(text: "", isGap: true),
+        Row(text: "之后"),
+    ]
+    let mm = buildMessages(rows: mrows, source: kMainSource, now: now, calendar: cal, chatName: "张三", ownName: "阿青")
+    check(mm.count == 3, "main：时间分隔条不算消息")
+    check(mm[0].content == "早" && mm[0].time == "2026-12-08T09:05:00+08:00" && mm[0].timeSource == "separator"
+          && mm[0].sender == "unknown", "main：近似时间，发送人未知")
+    check(mm[1].type == "gap" && mm[2].time.isEmpty, "main：缺口后时间清空")
+
+    check(guessType("[视频]") == "video" && guessType("[Photo]") == "image" && guessType("[随便写的]") == "text"
+          && guessType("他撤回了一条消息") == "system" && guessType("我说他撤回了一条消息，然后呢") == "text", "类型判断")
+
+    // 序列化
+    check(csvField("a,b") == "\"a,b\"" && csvField("他说\"好\"") == "\"他说\"\"好\"\"\"" && csvField("一\n二") == "\"一\n二\""
+          && csvField("一\r\n二") == "\"一\r\n二\"" && csvField("普通") == "普通", "CSV 转义")
+    check(jsonString("a\"b\\c\n\t\u{01}") == "\"a\\\"b\\\\c\\n\\t\\u0001\"", "JSON 转义")
+    let json = renderJSON(hm, meta: [("chat", jsonString("张三")), ("message_count", "8")])
+    if let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+       let arr = obj["messages"] as? [[String: Any]] {
+        check(arr.count == 8 && (arr[1]["content"] as? String) == "早啊, \"你\"好\n第二行"
+              && (arr[0]["time"] as? String) == "2026-12-08T09:05:00+08:00" && (obj["chat"] as? String) == "张三", "JSON 可解析且内容一致")
+    } else {
+        check(false, "JSON 可解析")
+    }
+    let csv = renderCSV(hm)
+    check(csv.hasPrefix("\u{FEFF}index,time,time_source,sender,sender_name,type,content\r\n")
+          && csv.contains("2,2026-12-08T09:06:00+08:00,exact,me,阿青,text,\"早啊, \"\"你\"\"好\n第二行\"\r\n"), "CSV 表头与转义后的行")
+
+    check(maskText("昨天 09:05") == "汉汉 99:99(8字)" && maskText("Hi 你好!") == "aa 汉汉!(6字)", "脱敏")
+    check(sampleIndexes(10, head: 2, tail: 3) == [0, 1, 7, 8, 9] && sampleIndexes(3, head: 2, tail: 3) == [0, 1, 2]
+          && sampleIndexes(0, head: 2, tail: 2).isEmpty, "抽样下标")
+    check(sanitizeFileName("a/b:c\n") == "a_b_c_" && sanitizeFileName("  ") == "chat", "文件名清理")
+
+    // ── 截图识别模式 ──
+    func lcg(_ seed: inout UInt64) -> UInt64 {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        return seed >> 17
+    }
+    func frameOf(_ sigs: [UInt64], _ blanks: [Bool], _ off: Int, _ h: Int = 600) -> FrameScan {
+        return FrameScan(height: h, sig: Array(sigs[off..<(off + h)]), blank: Array(blanks[off..<(off + h)]),
+                         avatar: [Bool](repeating: false, count: h), volatile: [Bool](repeating: false, count: h))
+    }
+    var seed: UInt64 = 42
+    var docSig: [UInt64] = []
+    var docBlank: [Bool] = []
+    for i in 0..<5000 {
+        let blank = (i / 13) % 3 == 0
+        docBlank.append(blank)
+        docSig.append(blank ? 7 : lcg(&seed))
+    }
+    let fa = frameOf(docSig, docBlank, 1000)
+    check(registerShift(prev: fa, cur: frameOf(docSig, docBlank, 1410), expected: 400)?.shift == 410, "配准：往更早的方向滚了 410 行")
+    check(registerShift(prev: fa, cur: frameOf(docSig, docBlank, 1410), expected: nil)?.shift == 410, "配准：没有预期值也能对上")
+    check(registerShift(prev: fa, cur: frameOf(docSig, docBlank, 870), expected: 0)?.shift == -130, "配准：往回滚")
+    check(registerShift(prev: fa, cur: fa, expected: 400)?.shift == 0, "配准：没有移动")
+    check(registerShift(prev: fa, cur: frameOf(docSig, docBlank, 3000), expected: 400) == nil, "配准：不相干的两帧对不上")
+    var perSig: [UInt64] = []
+    var perBlank: [Bool] = []
+    for i in 0..<5000 {
+        let k = i % 130
+        perBlank.append(k >= 100)
+        perSig.append(k >= 100 ? 7 : UInt64(k + 1) &* 2654435761)
+    }
+    let pa = frameOf(perSig, perBlank, 1000)
+    check(registerShift(prev: pa, cur: frameOf(perSig, perBlank, 1410), expected: 400)?.shift == 410, "配准：内容周期重复时取离预期最近的位移")
+    check(registerShift(prev: pa, cur: frameOf(perSig, perBlank, 1410), expected: 285)?.shift == 280, "配准：周期重复时预期值决定取哪一个")
+    // 重叠区域里有一大块每次截图都不一样的内容（动图）：标记出来之后照样能对上
+    let vbBase = frameOf(docSig, docBlank, 1410)
+    var vSig = vbBase.sig
+    var vBlank = vbBase.blank
+    var vVol = [Bool](repeating: false, count: 600)
+    for y in 0..<150 {
+        vSig[y] = UInt64(y) &+ 987654321
+        vBlank[y] = false
+        vVol[y] = true
+    }
+    let vb = FrameScan(height: 600, sig: vSig, blank: vBlank, avatar: vbBase.avatar, volatile: vVol)
+    let vbUnmarked = FrameScan(height: 600, sig: vSig, blank: vBlank, avatar: vbBase.avatar, volatile: [Bool](repeating: false, count: 600))
+    check(registerShift(prev: fa, cur: vb, expected: 400)?.shift == 410, "配准：跳过一直在变的像素行")
+    check(registerShift(prev: fa, cur: vbUnmarked, expected: 400) == nil, "配准：动图占了大半个重叠区又没标出来时，宁可报对不上")
+    check(runs([false, true, true, false, false, true, false, true], from: 0, to: 8, maxGap: 1) == [1..<3, 5..<8], "连续区段（允许小空隙）")
+
+    func od(_ s: String) -> String { return parseOcrDate(s, calendar: cal).map { fmt.string(from: $0) } ?? "nil" }
+    check(od("2026年12月9日 20:56") == "2026-12-09 20:56" && od("2026年12月9日20:54") == "2026-12-09 20:54"
+          && od("2026 年1月5日 9：07") == "2026-01-05 09:07" && od("2026年13月9日 20:56") == "nil" && od("昨天 20:56") == "nil",
+          "截图识别：行首日期解析")
+
+    func dl(_ t: String, _ x0: CGFloat, _ x1: CGFloat, _ y: CGFloat, conf: Float = 1, h: CGFloat = 15) -> DocLine {
+        return DocLine(text: t, x0: x0, x1: x1, y0: y, y1: y + h, conf: conf)
+    }
+    check(joinWrappedLines([dl("第一行写满了", 68, 440, 100), dl("接着写", 68, 120, 120), dl("新的一段", 68, 130, 140)], wrapEdge: 443)
+          == "第一行写满了接着写\n新的一段", "截图识别：自动折行的行接起来，真正的换行保留")
+    check(joinWrappedLines([dl("hello world this is", 68, 430, 100), dl("a test", 68, 110, 120)], wrapEdge: 443)
+          == "hello world this is a test", "截图识别：英文折行处补空格")
+    check(joinWrappedLines([dl("左半", 68, 100, 100), dl("右半", 150, 180, 101)], wrapEdge: 443) == "左半 右半", "截图识别：同一行被拆开的片段合并")
+
+    // 切分与整理：合成一段长图坐标下的内容
+    var sLines: [DocLine] = []
+    var sAvatars: [DocAvatar] = []
+    var sBlobs: [InkBlob] = []
+    let sigA = [Int](repeating: 200, count: 108), sigB = [Int](repeating: 40, count: 108)
+    func head(_ top: CGFloat, _ name: String, _ date: String, sig: [Int]?) {
+        if let s = sig { sAvatars.append(DocAvatar(y0: top, y1: top + 34, sig: s)) }
+        if !name.isEmpty { sLines.append(dl(name, 68, 68 + CGFloat(name.count) * 12, top + 3, h: 13)) }
+        if !date.isEmpty { sLines.append(dl(date, 411, 532, top + 4, conf: 0.5, h: 12)) }
+    }
+    head(10, "阿青", "2026年12月9日 20:56", sig: sigA)
+    sLines.append(dl("你好呀", 68, 110, 33))
+    head(75, "小张", "2026年12月9日20:55", sig: sigB)
+    sBlobs.append(InkBlob(rect: CGRect(x: 68, y: 100, width: 140, height: 248), fill: 1, colorful: 0.4))
+    sLines.append(dl("图里的字", 80, 150, 200, h: 7))
+    head(371, "小张", "2026年12月9日 20:50", sig: sigB)
+    sBlobs.append(InkBlob(rect: CGRect(x: 68, y: 392, width: 248, height: 114), fill: 1, colorful: 0.05))
+    sLines += [dl("标题文字", 78, 200, 405, h: 14), dl("描述", 78, 110, 428, h: 12), dl("缩略图里的字", 262, 300, 440, h: 7),
+               dl("某某应用", 96, 150, 484, h: 12)]
+    head(530, "阿青", "2026年12月9日 20:40", sig: sigA)
+    var moving = InkBlob(rect: CGRect(x: 68, y: 552, width: 100, height: 80), fill: 0.9, colorful: 0.6)
+    moving.animated = true
+    sBlobs.append(moving)
+    head(640, "阿育", "2026年12月9日 20:39", sig: sigA)
+    sBlobs.append(InkBlob(rect: CGRect(x: 68, y: 663, width: 18, height: 18), fill: 1, colorful: 0.9))
+    head(705, "", "2026年12月9日 20:38", sig: sigA)
+    sBlobs.append(InkBlob(rect: CGRect(x: 68, y: 730, width: 6, height: 12), fill: 1, colorful: 0))
+    head(770, "小张", "2026年12月9日 20:30", sig: sigB)
+    sBlobs.append(InkBlob(rect: CGRect(x: 68, y: 795, width: 160, height: 90), fill: 1, colorful: 0.5))
+    sLines.append(dl("0:15", 200, 222, 868, h: 10))
+    head(910, "小张", "2026年12月9日 20:20", sig: sigB)
+    sBlobs.append(InkBlob(rect: CGRect(x: 68, y: 932, width: 248, height: 114), fill: 1, colorful: 0.1))
+    sLines += [dl("报告.pdf", 78, 140, 945, h: 14), dl("1.2 MB", 78, 120, 968, h: 12), dl("微信电脑版", 78, 140, 1024, h: 12)]
+    head(1060, "小张", "2026年12月9日 20:10", sig: sigB)
+    sBlobs.append(InkBlob(rect: CGRect(x: 68, y: 1082, width: 248, height: 114), fill: 1, colorful: 0.02))
+    sLines += [dl("阿青和小张的聊天记录", 78, 220, 1095, h: 14), dl("阿青：你好", 78, 150, 1118, h: 12), dl("聊天记录", 78, 130, 1174, h: 12)]
+    sAvatars.append(DocAvatar(y0: 1210, y1: 1244, sig: sigA))
+    sLines.append(dl("很长很长的昵称 2026年12月8日 08:05", 68, 420, 1213, h: 13))
+    sLines += [dl("这一行一直写到了折行的地方", 68, 441, 1233), dl("然后接着写完。", 68, 170, 1253)]
+    head(1290, "小张", "2026年12月8日 08:00", sig: nil)        // 头像没检测到，只有日期
+    sLines.append(dl("最早的一条", 68, 140, 1313, conf: 0.3))
+    let sRows = splitRows(lines: sLines, avatars: sAvatars, blobs: sBlobs, gapsAt: [705], width: 560, docEnd: 1360)
+    let sDone = sRows.map { composeOcrRow($0, wrapEdge: 443, calendar: cal) }
+    let sWant = ["你好呀", "[图片]", "[链接] 标题文字\n描述\n某某应用", "[动画表情]", "[表情符号]", "[未识别]", "[视频] 0:15",
+                 "[文件] 报告.pdf\n1.2 MB\n微信电脑版", "[聊天记录] 阿青和小张的聊天记录\n阿青：你好\n聊天记录",
+                 "这一行一直写到了折行的地方然后接着写完。", "最早的一条"]
+    check(sDone.map { $0.content } == sWant, "截图识别：切分消息并整理正文")
+    check(sDone.map { guessType($0.content) } == ["text", "image", "link", "sticker", "text", "text", "video", "file", "forward", "text", "text"],
+          "截图识别：消息类型")
+    check(sDone.map { $0.date.map { fmt.string(from: $0) } ?? "nil" }.prefix(3) == ["2026-12-09 20:56", "2026-12-09 20:55", "2026-12-09 20:50"]
+          && sDone[9].date.map { fmt.string(from: $0) } == "2026-12-08 08:05" && sDone[9].name == "很长很长的昵称"
+          && sDone[10].date.map { fmt.string(from: $0) } == "2026-12-08 08:00", "截图识别：时间（含和昵称连在一起、头像缺失的情况）")
+    check(sDone[5].unread && sDone[5].gapBefore && !sDone[4].gapBefore && sDone[10].conf == 0.3 && sDone[0].conf == 1, "截图识别：未识别标记、缺口位置、置信度")
+    let sNames = canonicalNames(sDone)
+    check(Array(sNames.prefix(9)) == ["阿青", "小张", "小张", "阿青", "阿青", "阿青", "小张", "小张", "小张"] && sNames[9] == "很长很长的昵称",
+          "截图识别：用头像纠正个别识别错或没识别出的昵称")
+    let sMsgs = buildOcrMessages(Array(sDone.reversed()), calendar: cal, chatName: "小张", ownName: "阿青")
+    check(sMsgs.count == 12 && sMsgs[0].content == "最早的一条" && sMsgs[0].sender == "other" && sMsgs[0].conf == 0.3
+          && sMsgs[5].content == "[未识别]" && sMsgs[6].type == "gap" && sMsgs[11].sender == "me" && sMsgs[11].content == "你好呀"
+          && sMsgs.map { $0.index } == Array(1...12), "截图识别：生成消息（旧→新，缺口标记在正确的位置）")
+    let sCSV = renderCSV(sMsgs)
+    check(sCSV.hasPrefix("\u{FEFF}index,time,time_source,sender,sender_name,type,content,ocr_conf\r\n")
+          && sCSV.contains(",other,小张,text,最早的一条,0.3\r\n"), "截图识别：CSV 多一列 ocr_conf")
+
+    // 拼接：画一张合成的长图，切成一帧帧，检查每个头像、每张图只被取走一次
+    do {
+        let W = 560, listH = 583, headPx = Int(kOcrListTop)
+        var kinds: [Int] = []       // 0 文字 1 图片 2 卡片
+        var tops: [Int] = []
+        var heights: [Int] = []
+        var yy = 12
+        var rs: UInt64 = 7
+        for i in 0..<40 {
+            let kind = i % 7 == 3 ? 1 : (i % 11 == 5 ? 2 : 0)
+            let h = kind == 1 ? 90 + Int(lcg(&rs) % 200) : (kind == 2 ? 160 : 65 + 20 * Int(lcg(&rs) % 4))
+            kinds.append(kind)
+            tops.append(yy)
+            heights.append(h)
+            yy += h
+        }
+        let docH = yy + 30
+        let info = CGImageAlphaInfo.premultipliedLast.rawValue
+        var ok = false
+        if let cs = CGColorSpace(name: CGColorSpace.sRGB),
+           let dctx = CGContext(data: nil, width: W, height: docH, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: info) {
+            func fill(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ c: (Int, Int, Int)) {
+                dctx.setFillColor(red: CGFloat(c.0) / 255, green: CGFloat(c.1) / 255, blue: CGFloat(c.2) / 255, alpha: 1)
+                dctx.fill(CGRect(x: x, y: docH - y - h, width: w, height: h))
+            }
+            fill(0, 0, W, docH, (250, 250, 250))
+            for i in 0..<40 {
+                let t = tops[i]
+                fill(24, t, 34, 34, i % 2 == 0 ? (200, 60, 60) : (60, 60, 200))
+                fill(68, t + 3, 30 + Int(lcg(&rs) % 60), 12, (120, 120, 120))
+                fill(411, t + 4, 100 + Int(lcg(&rs) % 20), 11, (160, 160, 160))
+                if kinds[i] == 0 {
+                    for k in 0..<((heights[i] - 45) / 20) { fill(68, t + 23 + 20 * k, 40 + Int(lcg(&rs) % 330), 14, (30, 30, 30)) }
+                } else if kinds[i] == 1 {
+                    fill(68, t + 24, 120 + Int(lcg(&rs) % 100), heights[i] - 44, (40 + Int(lcg(&rs) % 150), 150, 60))
+                } else {
+                    fill(68, t + 22, 248, 114, (255, 255, 255))
+                    fill(78, t + 36, 150 + Int(lcg(&rs) % 60), 14, (30, 30, 30))
+                    fill(78, t + 114, 60, 12, (150, 150, 150))
+                }
+            }
+            if let doc = dctx.makeImage() {
+                func frameAt(_ off: Int) -> (Capture, FrameScan)? {
+                    let fh = headPx + listH
+                    guard let ctx = CGContext(data: nil, width: W, height: fh, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: info) else { return nil }
+                    ctx.setFillColor(red: 250.0 / 255, green: 250.0 / 255, blue: 250.0 / 255, alpha: 1)
+                    ctx.fill(CGRect(x: 0, y: 0, width: W, height: fh))
+                    ctx.draw(doc, in: CGRect(x: 0, y: fh - (headPx - off) - docH, width: W, height: docH))
+                    ctx.fill(CGRect(x: 0, y: fh - headPx, width: W, height: headPx))
+                    guard let img = ctx.makeImage(), let bmp = Bitmap(img) else { return nil }
+                    let s = scanFrame(bmp, top: headPx, x0: 20, x1: W - 16, avatarX: 20..<60, bg: (250, 250, 250))
+                    return (Capture(image: img, bitmap: bmp, origin: .zero, scale: 1), s)
+                }
+                let col = OcrCollector(scale: 1, width: CGFloat(W))
+                col.recognize = false
+                var off = 0
+                var shiftsOK = true
+                if var (cap, scan) = frameAt(0) {
+                    col.ingest(cap, scan, bg: (250, 250, 250), final: false)
+                    while off + listH < docH {
+                        let want = max(40, min(408, col.lastCutLocal - 30, listH - 120))
+                        let next = min(off + want, docH - listH)
+                        guard let (c2, s2) = frameAt(next) else { shiftsOK = false; break }
+                        let m = registerShift(prev: scan, cur: s2, expected: next - off + 7)
+                        if m?.shift != next - off { shiftsOK = false }
+                        col.docTopPx += next - off
+                        off = next
+                        cap = c2
+                        scan = s2
+                        col.ingest(cap, scan, bg: (250, 250, 250), final: off + listH >= docH)
+                    }
+                    let rows = splitRows(lines: [], avatars: col.avatars, blobs: col.blobs, gapsAt: col.gapsAt, width: CGFloat(W), docEnd: CGFloat(docH))
+                    let graphicCounts = rows.map { r in r.blobs.filter { $0.isGraphic }.count }
+                    let wantCounts = kinds.map { $0 == 0 ? 0 : 1 }
+                    let cardsOK = zip(rows, kinds).allSatisfy { r, k in k != 2 || r.blobs.contains { $0.isGraphic && abs($0.rect.width - 248) <= 2 && $0.fill > 0.95 } }
+                    ok = shiftsOK && col.gapsAt.isEmpty && rows.map { Int($0.top) } == tops && graphicCounts == wantCounts && cardsOK
+                }
+            }
+        }
+        check(ok, "截图识别：合成长图逐帧拼接后，40 条消息的头像和图块各只取到一次")
+    }
+
+    print(failures == 0 ? "✓ 自测通过：\(checks) 项全部正确" : "✗ 自测失败：\(failures)/\(checks) 项不正确")
+    return failures == 0 ? 0 : 1
+}
+
+// MARK: - 入口
+
+let gArgs = Args(CommandLine.arguments)
+switch gArgs.cmd {
+case "selftest":
+    exit(runSelftest())
+case "probe":
+    exit(runProbe(gArgs))
+case "export":
+    exit(runExport(gArgs))
+default:
+    print("""
+    用法：
+      swift wechat_ui_export.swift selftest              逻辑自测（不需要微信）
+      swift wechat_ui_export.swift probe [--show-text]   探测微信窗口的界面结构
+      swift wechat_ui_export.swift export [--name 名称] [--max-messages N] [--since yyyy-MM-dd] [--out 目录]
+    详细选项见文件开头的注释。
+    """)
+    exit(gArgs.cmd == "help" ? 0 : 64)
+}

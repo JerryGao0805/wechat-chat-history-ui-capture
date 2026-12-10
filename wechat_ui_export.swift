@@ -31,11 +31,31 @@
 //   --source ocr         强制使用截图识别模式（见下）
 //   --list-index N / --list-id ID   手动指定消息列表（编号和标识符见 probe 输出）
 //   --from-current       不先滚到最新一条，从当前位置开始采集（输出文件名会带上 _part-时分秒，不覆盖已有的导出）
+//   --update             增量备份：只导出上次备份之后的消息（自动找输出目录里这个会话最近一次的导出，见下）
+//   --update-from 文件   增量备份，并指定上次的导出文件（.json）
 //   --step N / --max-step N   每步滚动的起始 / 最大距离（点；默认按列表高度的 30% / 70%）
 //   --delay 秒 / --idle-limit N   每步之后的等待时间 / 连续多少步没有新内容就认为到头
 //
 // probe 调试选项：--list-index N 列出某个列表的全部行；--click 标题 先点一下某个按钮；
 //                 --visual 截图分析「聊天记录」窗口每行的版式。
+//
+// 增量备份（--update）：对同一个会话隔一段时间再备份时，只导出上次备份之后的新消息。
+//   - 做法：读上次导出的 JSON 的末尾（最后 40 条）；照常从最新一条往更早采，采到比上次备份的末尾更早的二十来条就停；
+//     再把这二十来条和上次备份的末尾按顺序整体比对，找到上次备份最后一条的位置，它之后的才写出来。
+//     比对只看「同一分钟 + 正文大致相同」，容许文字识别差一两个字、折行位置不同、动画表情被认成图片。
+//   - 上次的导出：--update 在输出目录里找 <会话名>_<日期>.json（包括带 _recovered、_update 的），文件头里的会话名要和
+//     当前的相同，取最后一条消息最新的那一份；文件放在别处或改过名时用 --update-from <文件> 指定。
+//     找不到时报错退出，不会悄悄变成全量导出。
+//   - 接上了：写出 <会话名>_<日期>_update.csv / .json（已存在则 _update2、_update3…），里面只有新增的消息，序号接着上次
+//     往下排；JSON 文件头多两项：update_of（接在哪一份后面）、first_index（第一条的序号）；complete 为 true，
+//     表示和上次的备份接上了。上次的文件不改动。没有新消息时不写文件。
+//   - 没接上（没采到上次备份的位置就被中断、窗口被挡住、指错了文件等）：采到的内容写成 <会话名>_part-时分秒_<日期> 分段文件，
+//     complete 为 false，退出码 3。分段文件不会被 --update 当成基准，重新运行 --update 仍然接在上一份好的备份后面。
+//   - 没给 --me-name 时沿用上次备份里自己的昵称（增量里可能只有一个人说话，没法靠两个昵称互相排除来判断）。
+//   - 不能和 --since、--max-messages、--from-current、--verify-stream、--source main 同时用。
+//   - 它不回头检查旧消息：上次备份之后才被撤回、删除的消息仍然留在旧文件里。
+//   - 没跑完的增量留下的进度文件（<会话名>_update.progress.jsonl）用 recover 恢复出来的是分段文件；
+//     要完成增量，直接重新运行 export --update 即可。
 //
 // 前提：系统设置 → 隐私与安全性 里给运行本脚本的终端 App 打开「辅助功能」；
 //       要识别发送人还需打开「屏幕与系统音频录制」。
@@ -60,7 +80,8 @@
 //     recover 不修改也不删除进度文件，结果里 complete 为 false（采集没有正常结束时）。目标文件已存在时文件名加 _recovered。
 //     下次导出同一个会话时如果上次的进度文件还在，会被改名成 <会话名>.<时间>.progress.jsonl 保留，不覆盖。
 //     进度文件里是聊天原文（文字识别的原始结果），格式见「进度文件」一节的注释。
-//   - 可用的选项：--name --out --max-messages --since --me-name --from-current --delay --idle-limit --keep-progress，
+//   - 可用的选项：--name --out --max-messages --since --me-name --from-current --update --update-from --delay --idle-limit
+//     --keep-progress，
 //     --max-step N（每步最多滚动多少点，默认大半屏），--debug-layout（结束时列出非文字、低置信度的消息，正文脱敏），
 //     --verify-stream（调试用：另外留一份全量数据，结束时用一次性处理的做法再算一遍，和边采边写写出的文件逐字节比较，
 //     不一致时退出码为 5；内存占用会随条数增长，只用于小范围核对）
@@ -561,6 +582,7 @@ final class ExportFilter {
     private(set) var passed = 0          // 通过 --since 的条数
     private(set) var kept = 0            // 最终写出的条数
     private(set) var withConf = false    // 写出的消息里有没有带识别置信度的（决定 CSV 有没有 ocr_conf 列）
+    var indexOffset = 0                  // 序号从 indexOffset + 1 开始（增量备份接着上次的序号往下排）
     private var lastConf = -1
     private var skip = 0
     private var seen = 0
@@ -594,7 +616,7 @@ final class ExportFilter {
         seen += 1
         guard seen > skip else { return nil }
         var out = m
-        out.index = seen - skip
+        out.index = seen - skip + indexOffset
         return out
     }
 }
@@ -2126,7 +2148,7 @@ func legacyOcrMessages(lines: [DocLine], avatars: [DocAvatar], blobs: [InkBlob],
 // 这样做还有一个好处：以后整理规则改了，或者 --me-name 给错了，可以从进度文件重新生成，不用重新采集。
 //
 // 每行一个 JSON 对象，按采集顺序（新→旧）追加，用 "t" 区分类型：
-//   header  开头一条：会话名、时区、窗口尺寸、筛选参数等
+//   header  开头一条：会话名、时区、窗口尺寸、筛选参数、是不是分段采集（segment）、增量接在哪一份后面（update_of）等
 //   row     一条消息的原始数据
 //   ckpt    每批末尾一条：累计条数、长图坐标等（留给以后做断点续跑）
 //   end     正常结束时写一条（是否采到头、是否按 --max-messages / --since 停下、结束原因）；没有它说明进程是中途被杀掉的
@@ -2240,13 +2262,16 @@ func parseJournalRow(_ obj: [String: Any]) -> OcrRow? {
 }
 
 func journalHeader(chatName: String, ownName: String?, timeZone: TimeZone, started: Date, width: CGFloat, scale: CGFloat,
-                   listHeight: CGFloat, since: Date?, maxMessages: Int?) -> String {
+                   listHeight: CGFloat, since: Date?, maxMessages: Int?, segment: Bool = false, updateOf: String? = nil) -> String {
     var s = "{\"t\":\"header\",\"format\":" + jsonString(kJournalFormat) + ",\"v\":\(kJournalVersion)"
     s += ",\"chat\":" + jsonString(chatName)
     s += ",\"me_name\":" + (ownName.map(jsonString) ?? "null")
     s += ",\"tz\":" + jsonString(timeZone.identifier)
     s += ",\"started\":" + journalNum(started.timeIntervalSince1970)
     s += ",\"source\":" + jsonString(kOcrSourceLabel)
+    // segment：这次采集不是一份从最新一条开始的完整备份（--from-current 或 --update），恢复时要写成分段文件
+    s += ",\"segment\":" + (segment ? "true" : "false")
+    if let u = updateOf { s += ",\"update_of\":" + jsonString(u) }
     s += ",\"width\":" + journalNum(width) + ",\"scale\":" + journalNum(scale) + ",\"list_height\":" + journalNum(listHeight)
     s += ",\"since\":" + (since.map { journalNum($0.timeIntervalSince1970) } ?? "null")
     s += ",\"max_messages\":" + (maxMessages.map { String($0) } ?? "null") + "}"
@@ -2435,6 +2460,11 @@ struct JournalExportConfig {
     var jsonPath: String
     var width: CGFloat
     var debugLayout = false
+    // 下面四项只有增量备份（--update）用
+    var dropOldest = 0             // 最旧的多少条上次已经备份过，不输出（仍参与折行边界和昵称的判断）
+    var leadingGap = false         // 上次备份的最后一条和第一条新增之间有一段没采到：开头先写一个缺口标记
+    var indexOffset = 0            // 序号从 indexOffset + 1 开始
+    var countWrittenGaps = false   // 汇总里的缺口数按实际写出的缺口标记算（重叠部分的缺口不算）
 }
 
 /// 从进度文件生成最终的 CSV / JSON。文件里是新→旧，这里按旧→新读两遍：
@@ -2450,6 +2480,11 @@ func exportFromJournal(_ j: JournalFile, stats inStats: ExportStats, config c: J
     var namePairs = Set<String>()        // 「头像类别 + 识别出的昵称」的不同组合，用来求全部不同的最终昵称
     let filter = ExportFilter(since: c.since, maxMessages: c.maxMessages)
     var noTime = 0, unread = 0, lowConf = 0, bad = j.badLines
+    var ordinal = 0, writtenGaps = 0
+    if c.leadingGap {
+        filter.count(date: nil, hasConf: false)
+        writtenGaps += 1
+    }
     for i in stride(from: n - 1, through: 0, by: -1) {
         autoreleasepool {
             guard let row = j.row(i) else {
@@ -2463,14 +2498,20 @@ func exportFromJournal(_ j: JournalFile, stats inStats: ExportStats, config c: J
             let k = canon.add(sig: row.avatarSig, name: r.name)
             clusters[i] = Int32(k)
             namePairs.insert("\(k)\u{1}\(r.name)")
+            ordinal += 1
+            if ordinal <= c.dropOldest { return }
             filter.count(date: r.date, hasConf: true)
-            if r.gapBefore { filter.count(date: nil, hasConf: false) }
+            if r.gapBefore {
+                filter.count(date: nil, hasConf: false)
+                writtenGaps += 1
+            }
             if r.date == nil { noTime += 1 }
             if r.unread { unread += 1 }
             if r.conf < 0.4 { lowConf += 1 }
         }
     }
     canon.seal()
+    filter.indexOffset = c.indexOffset
     filter.seal()
     var names = Set<String>()
     for p in namePairs {
@@ -2480,6 +2521,7 @@ func exportFromJournal(_ j: JournalFile, stats inStats: ExportStats, config c: J
     let senders = classifySenders(Array(names), chatName: c.chatName, ownName: c.ownName)
 
     var stats = inStats
+    if c.countWrittenGaps { stats.gaps = writtenGaps }
     stats.extra.insert("文字识别：置信度偏低的消息 \(lowConf) 条（见 ocr_conf 列），含未识别内容的 \(unread) 条，没读出时间的 \(noTime) 条", at: 0)
     if bad > 0 {
         stats.complete = false
@@ -2487,12 +2529,14 @@ func exportFromJournal(_ j: JournalFile, stats inStats: ExportStats, config c: J
     }
     return finishExport(filter: filter, stats: stats, chatName: c.chatName, csvPath: c.csvPath, jsonPath: c.jsonPath,
                         now: c.now, calendar: c.calendar, onSuccess: onSuccess, onFailure: onFailure) { emit in
-        var ordinal = 0
+        var ordinal = -c.dropOldest
+        if c.leadingGap { try emit(gapMarkerMessage()) }
         for i in stride(from: n - 1, through: 0, by: -1) where valid[i] {
             try autoreleasepool {
                 guard let row = j.row(i) else { return }
-                let r = composeOcrRow(row, wrapEdge: wrapEdge, calendar: c.calendar)
                 ordinal += 1
+                if ordinal <= 0 { return }
+                let r = composeOcrRow(row, wrapEdge: wrapEdge, calendar: c.calendar)
                 if c.debugLayout && (r.unread || r.date == nil || r.conf < 0.4 || r.content.hasPrefix("[")) {
                     let t = r.date.map { isoString($0, c.calendar) } ?? "无时间"
                     print("    [\(ordinal)] \(t) conf=\(r.conf) \(maskText(r.content.replacingOccurrences(of: "\n", with: "⏎"), limit: 60))")
@@ -2504,6 +2548,516 @@ func exportFromJournal(_ j: JournalFile, stats inStats: ExportStats, config c: J
     }
 }
 
+// MARK: - 增量备份（export --update）
+//
+// 只导出上次备份之后的消息。做法：读上次导出（JSON）的末尾；照常从最新一条往更早采，
+// 采到比上次备份末尾更早的二十来条就停下；把这二十来条和上次备份的末尾按顺序整体对齐，
+// 找到上次备份最后一条在新采集里的位置，它之后的才是新增的。
+// 同一条消息两次采集的结果不完全一样（文字识别会差一两个字、换行位置不同、动画表情可能被认成图片、
+// 昵称的纠正结果也可能不同），所以比对时只看「同一分钟 + 正文大致相同」，不要求逐字段相等。
+
+let kUpdateTailCount = 40      // 上次备份的末尾取多少条来对齐
+let kUpdateHeadCount = 80      // 新采集里最旧的多少条参与对齐（平时）
+let kUpdateHeadMax = 600       // 上次备份末尾那一分钟里消息特别多时，最多放宽到多少条
+let kUpdateOverlap = 22        // 数到多少条比锚点更早的消息后停下
+
+private let gISOParser: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyy-MM-dd'T'HH:mm:ssxxx"
+    return f
+}()
+
+/// isoString 的逆运算。带时区，得到的是绝对时刻。
+func parseISOTime(_ s: String) -> Date? {
+    return s.isEmpty ? nil : gISOParser.date(from: s)
+}
+
+/// 导出 JSON 里的一条消息。
+func parseExportItem(_ obj: [String: Any]) -> Message? {
+    guard let index = obj["index"] as? Int, let time = obj["time"] as? String, let type = obj["type"] as? String,
+          let content = obj["content"] as? String else { return nil }
+    var m = Message(index: index, time: time, timeSource: (obj["time_source"] as? String) ?? "", sender: (obj["sender"] as? String) ?? "unknown",
+                    senderName: (obj["sender_name"] as? String) ?? "", type: type, content: content, date: parseISOTime(time))
+    if let c = obj["ocr_conf"] as? Double { m.conf = Float(c) }
+    return m
+}
+
+struct ExportFileInfo {
+    var meta: [String: Any] = [:]
+    var tail: [Message] = []      // 末尾的消息（旧→新），包括缺口标记
+    var lastIndex = 0             // 最后一条消息的序号；一条消息都没有时是 first_index − 1
+    var ownName: String?          // sender 为 me 的消息的昵称
+}
+
+/// 读一份导出的 JSON：文件头的元数据、末尾 tailCount 条非缺口消息、自己的昵称。
+func readExportFile(path: String, tailCount: Int) -> ExportFileInfo? {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped), !data.isEmpty else { return nil }
+    return readExportByLines(data, tailCount: tailCount) ?? readExportWhole(data, tailCount: tailCount)
+}
+
+/// 本脚本写出的 JSON 每条消息占一行，所以从后往前按行读，不用把整份文件解析进内存。
+/// 文件不是这个格式（比如被别的工具重新排过版）时返回 nil。
+func readExportByLines(_ data: Data, tailCount: Int) -> ExportFileInfo? {
+    let marker = Data("\"messages\": [".utf8)
+    guard let r = data.range(of: marker, options: [], in: 0..<min(data.count, 1 << 16)),
+          let meta = (try? JSONSerialization.jsonObject(with: data.subdata(in: 0..<r.upperBound) + Data("]}".utf8))) as? [String: Any] else { return nil }
+    var info = ExportFileInfo()
+    info.meta = meta
+    let floor = r.upperBound
+    let meMarker = Array("\"sender\": \"me\"".utf8)
+    var reversed: [Message] = []
+    var nonGap = 0
+    var sawMessage = false
+    var bad = false
+    data.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+        guard let base = buf.baseAddress else { return }
+        let p = base.assumingMemoryBound(to: UInt8.self)
+        var end = data.count
+        while end > floor {
+            var i = end - 1
+            while i >= floor && p[i] != 0x0A { i -= 1 }
+            var a = i + 1, b = end
+            end = max(i, floor)
+            while a < b && (p[a] == 0x20 || p[a] == 0x09 || p[a] == 0x0D) { a += 1 }
+            while b > a && (p[b - 1] == 0x20 || p[b - 1] == 0x09 || p[b - 1] == 0x0D || p[b - 1] == 0x2C) { b -= 1 }
+            if b <= a { continue }
+            if p[a] != 0x7B {
+                // 文件结尾的 ] 和 }；别的内容说明不是一条消息一行
+                if b - a == 1 && (p[a] == 0x5D || p[a] == 0x7D) && !sawMessage { continue }
+                bad = true
+                return
+            }
+            let collecting = nonGap < tailCount
+            if !collecting {
+                // 末尾已经取够了，只是继续往前找自己的昵称
+                if info.ownName != nil { return }
+                let hit = meMarker.withUnsafeBytes { memmem(base + a, b - a, $0.baseAddress!, meMarker.count) != nil }
+                if !hit { continue }
+            }
+            guard let obj = (try? JSONSerialization.jsonObject(with: data.subdata(in: a..<b))) as? [String: Any],
+                  let m = parseExportItem(obj) else {
+                bad = true
+                return
+            }
+            if !sawMessage {
+                sawMessage = true
+                info.lastIndex = m.index
+            }
+            if info.ownName == nil && m.sender == "me" && !m.senderName.isEmpty { info.ownName = m.senderName }
+            if collecting {
+                reversed.append(m)
+                if m.type != "gap" { nonGap += 1 }
+            }
+        }
+    }
+    if bad { return nil }
+    if !sawMessage { info.lastIndex = ((meta["first_index"] as? Int) ?? 1) - 1 }
+    info.tail = reversed.reversed()
+    return info
+}
+
+/// 整份解析（文件不是一条消息一行时的退路）。
+func readExportWhole(_ data: Data, tailCount: Int) -> ExportFileInfo? {
+    guard var dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let items = dict["messages"] as? [[String: Any]] else { return nil }
+    dict["messages"] = nil
+    var info = ExportFileInfo()
+    info.meta = dict
+    let msgs = items.compactMap(parseExportItem)
+    guard msgs.count == items.count else { return nil }
+    info.lastIndex = msgs.last?.index ?? ((dict["first_index"] as? Int) ?? 1) - 1
+    info.ownName = msgs.last { $0.sender == "me" && !$0.senderName.isEmpty }?.senderName
+    var reversed: [Message] = []
+    var nonGap = 0
+    for m in msgs.reversed() where nonGap < tailCount {
+        reversed.append(m)
+        if m.type != "gap" { nonGap += 1 }
+    }
+    info.tail = reversed.reversed()
+    return info
+}
+
+/// 上次的备份：增量采集要接在它后面。
+struct UpdateBase {
+    var path: String
+    var fileName: String
+    var chat: String
+    var lastIndex: Int        // 最后一条消息的序号，增量的序号从它 + 1 开始
+    var tail: [Message]       // 末尾的非缺口消息（旧→新），最多 kUpdateTailCount 条
+    var anchor: Date          // 锚点时间：采到比它更早的若干条就可以停了
+    var ownName: String?      // 上次备份里自己的昵称
+}
+
+/// 读出一份导出的末尾。增量文件之间成链（元数据里的 update_of / first_index）：
+/// 最新一份不足 kUpdateTailCount 条时，顺着链往前补，但只有序号接得上才继续往前
+/// （上一份可能被同一天的全量导出覆盖过）。
+func loadUpdateBase(path: String) -> UpdateBase? {
+    guard let first = readExportFile(path: path, tailCount: kUpdateTailCount) else { return nil }
+    var tail = first.tail.filter { $0.type != "gap" }
+    var ownName = first.ownName
+    var cur = first
+    var curPath = path
+    var hops = 0
+    while tail.count < kUpdateTailCount, hops < 200, let prevName = cur.meta["update_of"] as? String, let firstIndex = cur.meta["first_index"] as? Int {
+        let dir = (curPath as NSString).deletingLastPathComponent
+        let prevPath = (dir as NSString).appendingPathComponent((prevName as NSString).lastPathComponent)
+        guard prevPath != curPath, let prev = readExportFile(path: prevPath, tailCount: kUpdateTailCount - tail.count),
+              prev.lastIndex + 1 == firstIndex else { break }
+        tail = prev.tail.filter { $0.type != "gap" } + tail
+        if ownName == nil { ownName = prev.ownName }
+        cur = prev
+        curPath = prevPath
+        hops += 1
+    }
+    if tail.count > kUpdateTailCount { tail = Array(tail.suffix(kUpdateTailCount)) }
+    // 锚点取最后 5 个时间的中位数：只看最后一条的话，它的日期万一识别错了（比如年份错成未来），以后每次增量都会接不上
+    let dated = tail.compactMap { $0.date }.suffix(5).sorted()
+    guard !dated.isEmpty else { return nil }
+    return UpdateBase(path: path, fileName: (path as NSString).lastPathComponent, chat: (first.meta["chat"] as? String) ?? "",
+                      lastIndex: first.lastIndex, tail: tail, anchor: dated[dated.count / 2], ownName: ownName)
+}
+
+/// 这份导出不能当增量基准的原因；可以用时返回 nil。
+/// 从主聊天窗口采集的导出（--source main），时间取自分隔条，只是近似值，没法按「同一分钟」和新采集对齐。
+func updateBaseProblem(_ b: UpdateBase) -> String? {
+    if b.tail.contains(where: { $0.timeSource == "separator" }) {
+        return "\(b.fileName) 是用 --source main 从主聊天窗口采集的，时间只是近似值，不能作为增量备份的基准。请先做一次全量导出（不加 --source main）"
+    }
+    return nil
+}
+
+/// 文件名是不是某个会话的导出：<会话名>[_recovered[N]]_<8 位日期>[_update[N]].json。
+/// 分段文件（_part-）不算：它不是从最新一条开始的，或者没和上一份接上。
+func isUpdateBaseName(_ file: String, chatName: String) -> Bool {
+    let stem = NSRegularExpression.escapedPattern(for: sanitizeFileName(chatName).precomposedStringWithCanonicalMapping)
+    return regexFirst("^" + stem + "(_recovered\\d*)?_\\d{8}(_update\\d*)?\\.json$", file.precomposedStringWithCanonicalMapping) != nil
+}
+
+/// 在输出目录里找这个会话最近的一份导出：文件名符合、文件头里的会话名相同，取末尾时间最新的。
+func findUpdateBase(outDir: String, chatName: String) -> UpdateBase? {
+    let files = ((try? FileManager.default.contentsOfDirectory(atPath: outDir)) ?? []).sorted()
+    var best: UpdateBase?
+    for f in files where isUpdateBaseName(f, chatName: chatName) {
+        guard let b = loadUpdateBase(path: (outDir as NSString).appendingPathComponent(f)), b.chat == chatName,
+              updateBaseProblem(b) == nil else { continue }
+        if let cur = best, (b.anchor, b.lastIndex) < (cur.anchor, cur.lastIndex) { continue }
+        best = b
+    }
+    return best
+}
+
+enum UpdateRequest {
+    case none
+    case base(UpdateBase)
+    case failed(String)
+}
+
+/// --update / --update-from 和别的选项的冲突。只看命令行，不碰微信。
+func updateArgsProblem(_ args: Args) -> String? {
+    let explicit = args.opts["update-from"]
+    guard args.flags.contains("update") || explicit != nil else { return nil }
+    if explicit == nil && !args.positional.isEmpty {
+        return "--update 不带参数；要指定上次的导出文件，请用 --update-from <文件>"
+    }
+    let conflicts: [(String, Bool)] = [
+        ("--since", args.opts["since"] != nil), ("--max-messages", args.opts["max-messages"] != nil),
+        ("--from-current", args.flags.contains("from-current")), ("--verify-stream", args.flags.contains("verify-stream")),
+        ("--source main", args.opts["source"] == "main"),
+    ]
+    if let c = conflicts.first(where: { $0.1 }) { return "--update 不能和 \(c.0) 同时使用" }
+    if let p = explicit, !FileManager.default.fileExists(atPath: p) { return "找不到 --update-from 指定的文件：\(p)" }
+    return nil
+}
+
+/// export 的参数里不碰微信就能发现的问题。在把微信带到前台之前检查：参数写错时不该先抢走焦点。
+func exportArgsProblem(_ args: Args) -> String? {
+    if args.opts["max-messages"] != nil && (args.int("max-messages") ?? 0) <= 0 { return "--max-messages 应为正整数" }
+    if let s = args.opts["since"], parseTimeLabel(s, now: Date(), calendar: Calendar.current) == nil {
+        return "--since 的日期格式应为 yyyy-MM-dd"
+    }
+    return updateArgsProblem(args)
+}
+
+/// 处理 --update / --update-from：检查不能同时用的选项，找到上次的备份。
+func resolveUpdateBase(_ args: Args, outDir: String, chatName: String) -> UpdateRequest {
+    let explicit = args.opts["update-from"]
+    guard args.flags.contains("update") || explicit != nil else { return .none }
+    if let problem = updateArgsProblem(args) { return .failed(problem) }
+    if let p = explicit {
+        guard let b = loadUpdateBase(path: p) else {
+            return .failed("--update-from 指定的文件读不出消息（需要本脚本导出的 JSON，且里面至少有一条带时间的消息）：\(p)")
+        }
+        if let problem = updateBaseProblem(b) { return .failed(problem) }
+        return .base(b)
+    }
+    if chatName == "chat" {
+        return .failed("没能从窗口标题读出会话名，无法自动找上次的导出。请用 --name 指定会话名，或者用 --update-from <文件> 指定上次的导出")
+    }
+    guard let b = findUpdateBase(outDir: outDir, chatName: chatName) else {
+        return .failed("在 \(outDir) 里没找到这个会话之前的导出（\(sanitizeFileName(chatName))_<日期>.json）。"
+                       + "第一次备份请去掉 --update；导出文件放在别处时用 --update-from <文件> 指定")
+    }
+    return .base(b)
+}
+
+/// 采到哪里可以停：数到 need 条比锚点更早的消息。
+/// 按条数而不是按「见过的最早时间」：一条日期被识别错不会让采集提前停下。
+struct UpdateStop {
+    let anchor: Date
+    let need: Int
+    private(set) var older = 0
+
+    init(anchor: Date, need: Int = kUpdateOverlap) {
+        self.anchor = anchor
+        self.need = need
+    }
+
+    mutating func see(_ date: Date) {
+        if date < anchor { older += 1 }
+    }
+
+    var reached: Bool { return older >= need }
+}
+
+/// 新采集里最旧的多少条参与对齐。dates 是新采集里最旧的若干条消息的时间（旧→新）。
+/// 平时是 kUpdateHeadCount 条；上次备份末尾那一分钟里消息特别多时要多取，保证这一段盖得住上次备份的最后一条。
+func updateHeadCount(dates: [Date?], anchor: Date) -> Int {
+    let limit = anchor.addingTimeInterval(60)
+    var last = -1
+    for (i, d) in dates.enumerated() {
+        if let d = d, d < limit { last = i }
+    }
+    return min(dates.count, max(kUpdateHeadCount, last + 1 + 12))
+}
+
+struct AlignResult {
+    var connected = false
+    var cut = 0               // 新采集（旧→新）的前 cut 条在上次备份里已经有了；之后的是新增
+    var matched = 0           // 吻合的条数
+    var compared = 0          // 参与比对的上次备份末尾的条数
+    var unmatchedOverlap = 0  // 重叠部分里没对上的新采集条数
+    var unmatchedOldTail = 0  // 上次备份最后有几条没对上（可能之后被撤回，也可能是识别差异）
+    var reason = ""           // 没接上的原因
+}
+
+private let kMediaTypes: Set<String> = ["image", "sticker", "video", "non_text"]
+
+/// 比对用的正文：去掉全部空白和换行（两次采集的折行位置可能不同），最多取前 200 个字。
+func alignText(_ m: Message) -> String {
+    return String(m.content.filter { !$0.isWhitespace }.prefix(200))
+}
+
+/// 两条消息是不是同一条（新旧两次采集各一条）。
+func sameForAlign(_ a: Message, _ ka: String, _ b: Message, _ kb: String) -> Bool {
+    if let x = a.date, let y = b.date, abs(x.timeIntervalSince(y)) >= 60 { return false }
+    // 图片、动画表情、视频只有占位文字，而且同一个动画表情两次可能分别被认成 [动画表情] 和 [图片]
+    if kMediaTypes.contains(a.type) && kMediaTypes.contains(b.type) { return true }
+    if ka == kb { return true }
+    let longer = max(ka.count, kb.count)
+    // 一两个字的消息要求完全相同：差一个字就是另一句话了
+    let limit = longer < 3 ? 0 : max(1, longer * 3 / 10)
+    if limit == 0 || abs(ka.count - kb.count) > limit { return false }
+    return editDistance(ka, kb) <= limit
+}
+
+/// 把上次备份的末尾 old 和新采集里最旧的一段 new（都是旧→新）对齐。
+/// 求两段的最长公共子序列，取「达到完整长度的最短 new 前缀」：边界那一分钟里有重复的短消息时宁可多留不丢。
+/// 用子序列而不是逐位比较：上次备份之后撤回、删除过末尾的某条消息时仍然能对上。
+func alignWithPrevious(old: [Message], new: [Message]) -> AlignResult {
+    var res = AlignResult()
+    let n = old.count, m = new.count
+    res.compared = n
+    guard n > 0, m > 0 else {
+        res.reason = m == 0 ? "这次没有采到消息" : "上次的备份里没有可以比对的消息"
+        return res
+    }
+    let ko = old.map(alignText), kn = new.map(alignText)
+    var same = [Bool](repeating: false, count: n * m)
+    for i in 0..<n {
+        for j in 0..<m { same[i * m + j] = sameForAlign(old[i], ko[i], new[j], kn[j]) }
+    }
+    let w = m + 1
+    var dp = [Int](repeating: 0, count: (n + 1) * w)
+    for i in 1...n {
+        for j in 1...m {
+            dp[i * w + j] = same[(i - 1) * m + (j - 1)] ? dp[(i - 1) * w + (j - 1)] + 1 : max(dp[(i - 1) * w + j], dp[i * w + (j - 1)])
+        }
+    }
+    let total = dp[n * w + m]
+    res.matched = total
+    guard total > 0 else {
+        res.reason = "新采集到的消息和上次备份的末尾没有一条对得上"
+        return res
+    }
+    var cut = 1
+    while dp[n * w + cut] < total { cut += 1 }
+    // 回溯出一组配对
+    var i = n, j = cut
+    var lastOld = -1, firstOld = n, firstNew = cut
+    while i > 0 && j > 0 {
+        if same[(i - 1) * m + (j - 1)] && dp[i * w + j] == dp[(i - 1) * w + (j - 1)] + 1 {
+            lastOld = max(lastOld, i - 1)
+            firstOld = i - 1
+            firstNew = j - 1
+            i -= 1
+            j -= 1
+        } else if dp[(i - 1) * w + j] >= dp[i * w + (j - 1)] {
+            i -= 1
+        } else {
+            j -= 1
+        }
+    }
+    res.cut = cut
+    res.unmatchedOverlap = (cut - firstNew) - total
+    res.unmatchedOldTail = n - 1 - lastOld
+    if total < min(3, n) {
+        res.reason = "只对上了 \(total) 条，不足以确认位置"
+    } else if lastOld < n - 10 {
+        res.reason = "上次备份的最后 10 条在新采集里都没有找到"
+    } else if Double(total) < Double(lastOld - firstOld + 1) * 0.6 {
+        res.reason = "对上的部分断断续续（\(lastOld - firstOld + 1) 条里只对上 \(total) 条）"
+    } else {
+        res.connected = true
+    }
+    return res
+}
+
+func printUpdateBase(_ base: UpdateBase?, chatName: String, calendar cal: Calendar) {
+    guard let b = base else { return }
+    print("增量备份：接在 \(b.fileName) 之后（它最后一条的序号是 \(b.lastIndex)，时间约 \(isoString(b.anchor, cal))）")
+    if !b.chat.isEmpty && b.chat != chatName {
+        print("提示：这份导出的会话名是「\(b.chat)」，和当前的「\(chatName)」不同，请确认没有指错文件。")
+    }
+}
+
+/// 消息都在内存里时（直接读界面模式）的增量收尾。msgs 为旧→新，含缺口标记。
+func finishUpdate(msgs: [Message], base b: UpdateBase, reachedBase: Bool, stats inStats: ExportStats, chatName: String, outBase: String,
+                  now: Date, calendar cal: Calendar, partialPath: String, savePartial: () -> Void) -> Int32 {
+    var stats = inStats
+    let real = msgs.indices.filter { msgs[$0].type != "gap" }
+    let cand = real.prefix(kUpdateHeadMax).map { msgs[$0] }
+    let head = Array(cand.prefix(updateHeadCount(dates: cand.map { $0.date }, anchor: b.anchor)))
+    let d = decideUpdate(base: b, head: head, reachedBase: reachedBase, stopReason: stats.stopReason, outBase: outBase, now: now)
+    stats.extra += d.notes
+    stats.limitReached = false
+    stats.complete = d.align.connected
+    var out = msgs
+    var offset = 0
+    if d.align.connected {
+        // 上次备份的最后一条及之前的都不要；它后面紧跟的缺口标记留着（它和第一条新增之间有一段没采到）
+        out = Array(msgs[(real[d.align.cut - 1] + 1)...])
+        offset = b.lastIndex
+        stats.metaExtra = d.metaExtra
+        stats.gaps = out.filter { $0.type == "gap" }.count
+        if !out.contains(where: { $0.type != "gap" }) {
+            try? FileManager.default.removeItem(atPath: partialPath)
+            if !stats.quiet {
+                print("\n结束：\(stats.stopReason)（滚动 \(stats.steps) 次，用时 \(Int(Date().timeIntervalSince(stats.started))) 秒）")
+                for line in stats.extra { print("  " + line) }
+                print("  上次备份之后没有新消息，没有写出文件。")
+            }
+            return 0
+        }
+    }
+    return finishExport(msgs: out, stats: stats, chatName: chatName, base: outBase, now: now, calendar: cal, maxMessages: nil, sinceDate: nil,
+                        paths: d.paths, indexOffset: offset, savePartial: savePartial)
+}
+
+/// 截图识别模式的增量收尾：把进度文件里最旧的一段和上次备份的末尾对齐，把结果写进 config 和 stats。
+/// 返回 true 表示接上了但没有新消息（不用写文件）。
+func applyUpdate(base b: UpdateBase, journal: JournalFile, reachedBase: Bool, outBase: String,
+                 config: inout JournalExportConfig, stats: inout ExportStats) -> Bool {
+    let head = journalOldestMessages(journal, count: kUpdateHeadMax, width: config.width, calendar: config.calendar)
+    let use = updateHeadCount(dates: head.msgs.map { $0.date }, anchor: b.anchor)
+    let d = decideUpdate(base: b, head: Array(head.msgs.prefix(use)), reachedBase: reachedBase, stopReason: stats.stopReason,
+                         outBase: outBase, now: config.now)
+    stats.extra += d.notes
+    stats.limitReached = false
+    stats.complete = d.align.connected
+    config.csvPath = d.paths.csv
+    config.jsonPath = d.paths.json
+    guard d.align.connected else { return false }
+    stats.metaExtra = d.metaExtra
+    config.dropOldest = d.align.cut
+    config.leadingGap = head.gapBefore[d.align.cut - 1]
+    config.indexOffset = b.lastIndex
+    config.countWrittenGaps = true
+    return !head.more && head.msgs.count == d.align.cut
+}
+
+/// 增量文件的路径：<base>_<日期>_update.csv / .json，已存在则 _update2、_update3…
+func updatePaths(base: String, date: Date) -> (csv: String, json: String) {
+    let plain = exportPaths(base: base, date: date)
+    let stem = String(plain.json.dropLast(5))
+    var k = 1
+    while true {
+        let s = stem + "_update" + (k == 1 ? "" : String(k))
+        if !FileManager.default.fileExists(atPath: s + ".csv") && !FileManager.default.fileExists(atPath: s + ".json") {
+            return (s + ".csv", s + ".json")
+        }
+        k += 1
+    }
+}
+
+/// 分段文件名里的后缀。分段文件不是从最新一条开始的（--from-current），或者没能和上一份接上（--update 失败），
+/// 所以不会被 --update 当成基准。
+func partStamp(_ date: Date) -> String {
+    let f = DateFormatter()
+    f.dateFormat = "HHmmss"
+    return "_part-" + f.string(from: date)
+}
+
+/// 增量收尾时的决定：接上了没有、写到哪里、汇总里要说明什么。
+struct UpdateDecision {
+    var align: AlignResult
+    var paths: (csv: String, json: String)
+    var notes: [String] = []
+    var metaExtra: [(String, String)] = []
+}
+
+/// head 是新采集里最旧的一段（旧→新，不含缺口标记）；reachedBase 表示采集是采到了上次备份的位置才停的。
+func decideUpdate(base b: UpdateBase, head: [Message], reachedBase: Bool, stopReason: String, outBase: String, now: Date) -> UpdateDecision {
+    var ar = alignWithPrevious(old: b.tail, new: head)
+    if !ar.connected && !reachedBase {
+        ar.reason = "采集在到达上次备份的位置之前就停了（\(stopReason)）"
+    }
+    if ar.connected {
+        var d = UpdateDecision(align: ar, paths: updatePaths(base: outBase, date: now))
+        d.metaExtra = [("update_of", jsonString(b.fileName)), ("first_index", String(b.lastIndex + 1))]
+        d.notes.append("增量：接在 \(b.fileName) 之后；和它的末尾比对 \(ar.compared) 条，吻合 \(ar.matched) 条；序号从 \(b.lastIndex + 1) 开始")
+        if ar.unmatchedOverlap > 0 {
+            d.notes.append("重叠部分有 \(ar.unmatchedOverlap) 条和上次备份没对上（多半是文字识别的差异），没有写进增量")
+        }
+        if ar.unmatchedOldTail > 0 {
+            d.notes.append("⚠ 上次备份的最后 \(ar.unmatchedOldTail) 条在这次采集里没有找到（可能之后被撤回了，也可能是识别差异）。"
+                           + "如果是后者，增量开头的 \(ar.unmatchedOldTail) 条（序号 \(b.lastIndex + 1) 起）可能和上次备份的末尾重复，请核对")
+        }
+        return d
+    }
+    var d = UpdateDecision(align: ar, paths: exportPaths(base: outBase + partStamp(now), date: now))
+    d.notes.append("⚠ 没能和上次的备份（\(b.fileName)）接上：\(ar.reason)")
+    d.notes.append("  这次采到的内容写成了分段文件，不会被下次 --update 当成基准；下次 --update 仍然从 \(b.fileName) 接起")
+    d.notes.append("  反复接不上时，请去掉 --update 做一次全量导出")
+    return d
+}
+
+/// 进度文件里最旧的 count 条消息（旧→新），只用于和上次备份对齐：用默认的折行边界整理，不纠正昵称。
+/// more 表示除了这些之外进度文件里还有更新的消息。
+func journalOldestMessages(_ j: JournalFile, count: Int, width: CGFloat, calendar cal: Calendar) -> (msgs: [Message], gapBefore: [Bool], more: Bool) {
+    var msgs: [Message] = []
+    var gaps: [Bool] = []
+    var i = j.rowCount - 1
+    while i >= 0 && msgs.count < count {
+        if let row = j.row(i) {
+            let r = composeOcrRow(row, wrapEdge: width - kOcrWrapMargin, calendar: cal)
+            msgs.append(ocrMessage(r, name: r.name, senders: [:], calendar: cal))
+            gaps.append(r.gapBefore)
+        }
+        i -= 1
+    }
+    return (msgs, gaps, i >= 0)
+}
+
 // MARK: - 命令行参数
 
 struct Args {
@@ -2513,7 +3067,7 @@ struct Args {
     var positional: [String] = []    // 不带 -- 的参数（recover 的进度文件路径）
 
     static let valued: Set<String> = ["depth", "max-nodes", "list-index", "list-id", "name", "out", "source", "max-messages",
-                                      "since", "step", "max-step", "delay", "me-name", "idle-limit", "press", "click"]
+                                      "since", "step", "max-step", "delay", "me-name", "idle-limit", "press", "click", "update-from"]
 
     init(_ argv: [String]) {
         cmd = argv.count > 1 ? argv[1] : "help"
@@ -2914,13 +3468,14 @@ func writePartial(_ rows: [Row], to path: String) {
 
 /// 「从当前位置开始」的导出只是一段，文件名带上时刻，免得盖掉同一天已经导出的那一份。
 func partSuffix(_ args: Args, now: Date) -> String {
-    guard args.flags.contains("from-current") else { return "" }
-    let f = DateFormatter()
-    f.dateFormat = "HHmmss"
-    return "_part-" + f.string(from: now)
+    return args.flags.contains("from-current") ? partStamp(now) : ""
 }
 
 func runExport(_ args: Args) -> Int32 {
+    if let problem = exportArgsProblem(args) {
+        print("✗ " + problem)
+        return 1
+    }
     guard ensureTrusted(prompt: true) else {
         printPermissionHelp()
         return 2
@@ -3009,6 +3564,16 @@ func runExport(_ args: Args) -> Int32 {
     let delay = useconds_t(max(0.03, args.double("delay") ?? 0.15) * 1_000_000)
     let idleLimit = max(3, args.int("idle-limit") ?? 15)
 
+    var updateBase: UpdateBase?
+    switch resolveUpdateBase(args, outDir: outDir, chatName: chatName) {
+    case .none:
+        break
+    case .base(let b):
+        updateBase = b
+    case .failed(let why):
+        print("✗ " + why)
+        return 1
+    }
     try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
     let base = outDir + "/" + sanitizeFileName(chatName) + partSuffix(args, now: now)
     let partialPath = base + ".partial.jsonl"
@@ -3022,9 +3587,10 @@ func runExport(_ args: Args) -> Int32 {
             print("提示：没有「屏幕录制」权限，无法识别发送人，sender 将全部为 unknown。")
         }
     }
-    let ownName = args.opts["me-name"] ?? detectOwnNickname(appEl)
+    let ownName = args.opts["me-name"] ?? detectOwnNickname(appEl) ?? updateBase?.ownName
 
     print("会话：\(chatName)")
+    printUpdateBase(updateBase, chatName: chatName, calendar: cal)
     print("数据来源：" + (source.name == "history" ? "「聊天记录」窗口（逐条精确时间）" : "主聊天窗口（时间为近似值）"))
     print("发送人识别：" + (resolver != nil ? "开启（自己的昵称：\(ownName ?? "未知，可用 --me-name 指定")）" : "关闭"))
     print("3 秒后开始。导出期间请不要动鼠标、键盘和微信窗口；按 Ctrl+C 可提前结束并保存已采集部分。")
@@ -3078,6 +3644,7 @@ func runExport(_ args: Args) -> Int32 {
     let started = Date()
     var lastReport = Date()
     var lastCheckpoint = Date()
+    var updateStop = updateBase.map { UpdateStop(anchor: $0.anchor, need: kUpdateOverlap + 3) }
     // 识别发送人时每一行都要完整露过面，所以相邻两屏要留更多重叠
     let growAbove = resolver != nil ? 0.8 : 0.75
     let shrinkBelow = resolver != nil ? 0.5 : 0.4
@@ -3195,6 +3762,19 @@ func runExport(_ args: Args) -> Int32 {
                 limitReached = true
                 break
             }
+            if updateStop != nil {
+                // 增量：数新采到的行里有多少条比上次备份的末尾更早
+                for row in acc[0..<(acc.count - before)] {
+                    let t = source.inlineTime ? splitInlineTime(row.text, now: now, calendar: cal).time
+                                              : parseTimeLabel(row.text, now: now, calendar: cal)
+                    if let p = t, p.hasTime { updateStop!.see(p.date) }
+                }
+                if updateStop!.reached {
+                    stopReason = "已到上次备份的位置"
+                    limitReached = true
+                    break
+                }
+            }
         }
         if Date().timeIntervalSince(lastReport) > 2 {
             lastReport = Date()
@@ -3216,6 +3796,10 @@ func runExport(_ args: Args) -> Int32 {
     var stats = ExportStats(complete: complete, gaps: gaps, steps: steps, started: started, stopReason: stopReason,
                             sourceLabel: "WeChat for Mac UI (Accessibility API), " + source.name, showSenders: resolver != nil, extra: extra)
     stats.limitReached = limitReached
+    if let b = updateBase {
+        return finishUpdate(msgs: msgs, base: b, reachedBase: complete || (updateStop?.reached ?? false), stats: stats, chatName: chatName,
+                            outBase: base, now: now, calendar: cal, partialPath: partialPath, savePartial: { writePartial(acc, to: partialPath) })
+    }
     return finishExport(msgs: msgs, stats: stats, chatName: chatName, base: base, now: now, calendar: cal,
                         maxMessages: maxMessages, sinceDate: sinceDate, savePartial: { writePartial(acc, to: partialPath) })
 }
@@ -3232,6 +3816,7 @@ struct ExportStats {
     var extra: [String] = []     // 追加在汇总后面的说明
     var quiet = false            // 不打印汇总（自测用）
     var limitReached = false     // 是按 --max-messages / --since 停下的：没采到最早一条也算正常结束
+    var metaExtra: [(String, String)] = []   // 追加在 JSON 元数据后面的项（值是已经写成 JSON 的文本）；增量备份用
 }
 
 func exportPaths(base: String, date: Date) -> (csv: String, json: String) {
@@ -3249,7 +3834,7 @@ func exportMeta(chatName: String, now: Date, calendar cal: Calendar, stats: Expo
         ("complete", stats.complete ? "true" : "false"),
         ("gaps", String(stats.gaps)),
         ("message_count", String(count)),
-    ]
+    ] + stats.metaExtra
 }
 
 /// 消息由 feed 按旧→新逐条给出（不要求全在内存里）；filter 必须已经数过一遍并 seal。
@@ -3302,11 +3887,13 @@ func finishExport(filter: ExportFilter, stats: ExportStats, chatName: String, cs
 
 /// 消息已经全在内存里时的入口（直接读界面模式）。
 func finishExport(msgs all: [Message], stats: ExportStats, chatName: String, base: String, now: Date, calendar cal: Calendar,
-                  maxMessages: Int?, sinceDate: Date?, savePartial: () -> Void) -> Int32 {
+                  maxMessages: Int?, sinceDate: Date?, paths given: (csv: String, json: String)? = nil, indexOffset: Int = 0,
+                  savePartial: () -> Void) -> Int32 {
     let filter = ExportFilter(since: sinceDate, maxMessages: maxMessages)
     for m in all { filter.count(date: m.date, hasConf: m.conf != nil) }
+    filter.indexOffset = indexOffset
     filter.seal()
-    let paths = exportPaths(base: base, date: now)
+    let paths = given ?? exportPaths(base: base, date: now)
     let partialPath = base + ".partial.jsonl"
     return finishExport(filter: filter, stats: stats, chatName: chatName, csvPath: paths.csv, jsonPath: paths.json, now: now, calendar: cal,
                         onSuccess: { try? FileManager.default.removeItem(atPath: partialPath) },
@@ -3376,20 +3963,32 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
     }
     let delay = useconds_t(max(0.03, args.double("delay") ?? 0.15) * 1_000_000)
     let idleLimit = max(3, args.int("idle-limit") ?? 8)
-    let ownName = args.opts["me-name"]
+    var updateBase: UpdateBase?
+    switch resolveUpdateBase(args, outDir: outDir, chatName: chatName) {
+    case .none:
+        break
+    case .base(let b):
+        updateBase = b
+    case .failed(let why):
+        print("✗ " + why)
+        return 1
+    }
+    // 增量时没给 --me-name 就沿用上次备份里自己的昵称：增量里可能只有一个人说话，靠两个昵称互相排除的办法用不上
+    let ownName = args.opts["me-name"] ?? updateBase?.ownName
     let stepCap = args.int("max-step").map { CGFloat($0) }   // 每一步最多滚动多少点（默认大半屏）
     try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
     let base = outDir + "/" + sanitizeFileName(chatName) + partSuffix(args, now: now)
-    let progressPath = base + ".progress.jsonl"
+    let progressStem = base + (updateBase != nil ? "_update" : "")
+    let progressPath = progressStem + ".progress.jsonl"
     if let attrs = try? FileManager.default.attributesOfItem(atPath: progressPath), ((attrs[.size] as? NSNumber)?.intValue ?? 0) > 0 {
         // 上次的采集没有正常结束（进程被杀或断电）：留下的进度文件改名保留，不覆盖
         let f = DateFormatter()
         f.dateFormat = "yyyyMMdd-HHmmss"
         let stamp = f.string(from: (attrs[.modificationDate] as? Date) ?? now)
-        var kept = "\(base).\(stamp).progress.jsonl"
+        var kept = "\(progressStem).\(stamp).progress.jsonl"
         var k = 2
         while FileManager.default.fileExists(atPath: kept) {
-            kept = "\(base).\(stamp)-\(k).progress.jsonl"
+            kept = "\(progressStem).\(stamp)-\(k).progress.jsonl"
             k += 1
         }
         guard (try? FileManager.default.moveItem(atPath: progressPath, toPath: kept)) != nil else {
@@ -3401,8 +4000,10 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
     }
 
     print("会话：\(chatName)")
+    printUpdateBase(updateBase, chatName: chatName, calendar: cal)
     print("数据来源：「聊天记录」窗口的截图 + 系统文字识别（正文可能有个别错字；夹在文字里的表情符号会丢失）")
-    print("自己的昵称：\(ownName ?? "未指定（单聊会自动判断；群聊请用 --me-name 指定）")")
+    let ownNote = ownName != nil && args.opts["me-name"] == nil ? "（沿用上次备份）" : ""
+    print("自己的昵称：\(ownName.map { $0 + ownNote } ?? "未指定（单聊会自动判断；群聊请用 --me-name 指定）")")
     print("3 秒后开始。导出期间请不要动鼠标、键盘和微信窗口；按 Ctrl+C 可提前结束并保存已采集部分。")
     sleep(3)
     signal(SIGINT) { _ in gInterrupted = 1 }
@@ -3521,9 +4122,11 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
     col.keepAll = args.flags.contains("verify-stream")
     let dateLeft = win.rect.width - kOcrDateWidth
     var oldest: Date?
+    var updateStop = updateBase.map { UpdateStop(anchor: $0.anchor) }
     col.onNewLine = { l in
         guard l.x0 >= dateLeft, let d = parseOcrDate(l.text, calendar: cal) else { return }
         if oldest == nil || d < oldest! { oldest = d }
+        updateStop?.see(d)
     }
     guard let writer = JournalWriter(path: progressPath) else {
         print("✗ 无法创建进度文件 \(progressPath)")
@@ -3531,7 +4134,9 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
     }
     let flusher = JournalFlusher(col: col, writer: writer)
     guard flusher.writeHeader(journalHeader(chatName: chatName, ownName: ownName, timeZone: cal.timeZone, started: now, width: win.rect.width,
-                                            scale: scale, listHeight: CGFloat(scan.height) / scale, since: sinceDate, maxMessages: maxMessages)) else {
+                                            scale: scale, listHeight: CGFloat(scan.height) / scale, since: sinceDate, maxMessages: maxMessages,
+                                            segment: updateBase != nil || args.flags.contains("from-current"),
+                                            updateOf: updateBase?.fileName)) else {
         print("✗ 进度文件 \(progressPath) 写不进去（磁盘可能满了），没有开始采集。")
         writer.close()
         return 1
@@ -3574,6 +4179,11 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
         }
         if let s = sinceDate, let o = oldest, o < s {
             stopReason = "已到 --since 指定的日期"
+            limitReached = true
+            return false
+        }
+        if let u = updateStop, u.reached {
+            stopReason = "已到上次备份的位置"
             limitReached = true
             return false
         }
@@ -3686,10 +4296,21 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
                             sourceLabel: kOcrSourceLabel, showSenders: true, extra: extra)
     stats.limitReached = limitReached
     let paths = exportPaths(base: base, date: now)
-    let config = JournalExportConfig(chatName: chatName, ownName: ownName, since: sinceDate, maxMessages: maxMessages, calendar: cal, now: now,
+    var config = JournalExportConfig(chatName: chatName, ownName: ownName, since: sinceDate, maxMessages: maxMessages, calendar: cal, now: now,
                                      csvPath: paths.csv, jsonPath: paths.json, width: win.rect.width,
                                      debugLayout: args.flags.contains("debug-layout"))
     let keep = args.flags.contains("keep-progress")
+    if let b = updateBase {
+        // 增量：和上次备份的末尾对齐，只输出它之后的消息
+        let reached = complete || (updateStop?.reached ?? false)
+        if applyUpdate(base: b, journal: journal, reachedBase: reached, outBase: base, config: &config, stats: &stats) {
+            if !keep { try? FileManager.default.removeItem(atPath: progressPath) }
+            print("\n结束：\(stopReason)（滚动 \(steps) 次，用时 \(Int(Date().timeIntervalSince(started))) 秒）")
+            for line in stats.extra { print("  " + line) }
+            print("  上次备份之后没有新消息，没有写出文件。")
+            return 0
+        }
+    }
     let code = exportFromJournal(journal, stats: stats, config: config,
                                  onSuccess: { if !keep { try? FileManager.default.removeItem(atPath: progressPath) } },
                                  onFailure: { "已采集的内容还在 \(progressPath)，可以用 recover 重新生成" })
@@ -3771,8 +4392,12 @@ func runRecover(_ args: Args) -> Int32 {
     var outDir = args.opts["out"] ?? (path as NSString).deletingLastPathComponent
     if outDir.isEmpty { outDir = "." }
     try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+    // 分段采集（--from-current）或没跑完的增量（--update）留下的进度文件：恢复出来的也是分段文件，
+    // 文件名带 _part-，不会被 --update 当成完整的备份接在后面
+    let updateOf = journal.header["update_of"] as? String
+    let segment = (journal.header["segment"] as? Bool) ?? ((path as NSString).lastPathComponent.contains("_part-"))
     // 不覆盖已有的导出文件
-    let base = outDir + "/" + sanitizeFileName(chatName)
+    let base = outDir + "/" + sanitizeFileName(chatName) + (segment ? partStamp(started) : "")
     var paths = exportPaths(base: base, date: started)
     var k = 1
     while FileManager.default.fileExists(atPath: paths.csv) || FileManager.default.fileExists(atPath: paths.json) {
@@ -3790,7 +4415,15 @@ func runRecover(_ args: Args) -> Int32 {
                             sourceLabel: (journal.header["source"] as? String) ?? kOcrSourceLabel, showSenders: true, extra: extra)
     stats.quiet = args.flags.contains("quiet")
     stats.limitReached = (journal.end?["limit"] as? Bool) ?? false
-    if !stats.quiet { print("从进度文件恢复：\(journal.rowCount) 条消息" + (journal.end == nil ? "（采集进程没有正常结束）" : "")) }
+    if !stats.quiet {
+        print("从进度文件恢复：\(journal.rowCount) 条消息" + (journal.end == nil ? "（采集进程没有正常结束）" : ""))
+        if let u = updateOf {
+            print("提示：这份进度文件来自一次没跑完的增量备份（接在 \(u) 之后）。恢复出来的是分段文件，里面可能有和上次备份重复的消息，")
+            print("      也不会被 --update 当成基准。要完成增量，直接重新运行 export --update 即可。")
+        } else if segment {
+            print("提示：这份进度文件来自 --from-current 的分段采集，恢复出来的也是分段文件。")
+        }
+    }
     let config = JournalExportConfig(chatName: chatName, ownName: ownName, since: since, maxMessages: maxMessages, calendar: cal, now: now,
                                      csvPath: paths.csv, jsonPath: paths.json, width: width, debugLayout: args.flags.contains("debug-layout"))
     return exportFromJournal(journal, stats: stats, config: config, onSuccess: {}, onFailure: { "进度文件没有被改动" })
@@ -4529,6 +5162,10 @@ func runSelftest() -> Int32 {
         var total = 0
         var gaps = 0
         var msgs: [Message] = []     // 一次性处理得到的消息
+        var connected = false        // 增量：和上次的备份接上了
+        var nothingNew = false       // 增量：接上了但没有新消息
+        var jsonPath = ""
+        var notes: [String] = []
     }
     func synDoc(_ n: Int, seed: UInt64, noAvatarEvery: Int = 0, tallAt: [Int: Int] = [:]) -> [SynMsg] {
         var s = seed
@@ -4562,8 +5199,12 @@ func runSelftest() -> Int32 {
         return out
     }
     var synCount = 0
+    /// dateShift：第 i 条消息的日期按第 i − dateShift 条来给（在原有消息上面加了 dateShift 条新的之后，原有消息的日期不变）。
+    /// update：做增量，接在这份备份后面。
     func syntheticRun(_ msgs: [SynMsg], stopAfterFrames: Int? = nil, jumpAtFrame: Int? = nil, restartAtFrame: Int? = nil,
-                      ownName: String? = nil, maxMessages: Int? = nil) -> SynResult {
+                      ownName givenOwnName: String? = nil, maxMessages: Int? = nil, dateShift: Int = 0, update: UpdateBase? = nil,
+                      outBase: String? = nil) -> SynResult {
+        let ownName = givenOwnName ?? update?.ownName
         synCount += 1
         var res = SynResult()
         res.journal = tmpRoot + "/syn\(synCount).progress.jsonl"
@@ -4619,10 +5260,10 @@ func runSelftest() -> Int32 {
             }
             for (i, m) in msgs.enumerated() {
                 if !m.name.isEmpty { add(m.name, 68, m.top + 3, 40, 12, 1) }
-                add(dateText(i), 411, m.top + 4, 110, 11, 0.5)
+                add(dateText(i - dateShift), 411, m.top + 4, 110, 11, 0.5)
                 for (k, tl) in m.texts.enumerated() { add(tl.text, 68, m.top + 23 + 20 * k, tl.w, 14, k == 1 ? 0.3 : 1) }
                 if m.kind == 2 {
-                    add("卡片标题\(i)", 78, m.top + 36, 180, 14, 1)
+                    add("卡片标题\(i - dateShift)", 78, m.top + 36, 180, 14, 1)
                     add("某某应用", 78, m.top + 114, 60, 12, 0.5)
                 }
             }
@@ -4631,7 +5272,12 @@ func runSelftest() -> Int32 {
         guard let writer = JournalWriter(path: res.journal) else { return res }
         let flusher = JournalFlusher(col: col, writer: writer)
         _ = flusher.writeHeader(journalHeader(chatName: "小张", ownName: ownName, timeZone: cal.timeZone, started: now, width: CGFloat(W), scale: 1,
-                                              listHeight: CGFloat(listH), since: nil, maxMessages: maxMessages))
+                                              listHeight: CGFloat(listH), since: nil, maxMessages: maxMessages,
+                                              segment: update != nil, updateOf: update?.fileName))
+        var updateStop = update.map { UpdateStop(anchor: $0.anchor) }
+        col.onNewLine = { l in
+            if l.x0 >= CGFloat(W) - kOcrDateWidth, let d = parseOcrDate(l.text, calendar: cal) { updateStop?.see(d) }
+        }
         guard var (cap, scan) = frameAt(0) else { return res }
         var frames = 1
         var complete = false
@@ -4643,6 +5289,7 @@ func runSelftest() -> Int32 {
                 break
             }
             if let stop = stopAfterFrames, frames >= stop { break }
+            if let u = updateStop, u.reached { break }
             var next = min(off + max(40, min(408, col.lastCutLocal - 30, listH - 120)), docH - listH)
             if jumpAtFrame == frames { next = min(off + listH + 170, docH - listH) }   // 一步滚过了头，中间有一段没采到
             guard let (c2, s2) = frameAt(next) else { return res }
@@ -4666,9 +5313,20 @@ func runSelftest() -> Int32 {
         res.total = col.avatarTotal
         res.gaps = col.gapTotal
         guard let jf = JournalFile(path: res.journal) else { return res }
-        let st = quietStats(complete: complete, gaps: col.gapTotal, steps: frames)
-        let config = JournalExportConfig(chatName: "小张", ownName: ownName, since: nil, maxMessages: maxMessages, calendar: cal, now: now,
+        var st = quietStats(complete: complete, gaps: col.gapTotal, steps: frames)
+        var config = JournalExportConfig(chatName: "小张", ownName: ownName, since: nil, maxMessages: maxMessages, calendar: cal, now: now,
                                          csvPath: tmpRoot + "/syn\(synCount).csv", jsonPath: tmpRoot + "/syn\(synCount).json", width: CGFloat(W))
+        if let b = update {
+            let nothing = applyUpdate(base: b, journal: jf, reachedBase: complete || (updateStop?.reached ?? false),
+                                      outBase: outBase ?? (tmpRoot + "/小张"), config: &config, stats: &st)
+            res.connected = st.complete
+            res.notes = st.extra
+            if nothing {
+                res.nothingNew = true
+                return res
+            }
+        }
+        res.jsonPath = config.jsonPath
         res.code = exportFromJournal(jf, stats: st, config: config, onSuccess: {}, onFailure: { "" })
         let cmp = compareStreamWithLegacy(col: col, complete: complete, stats: st, config: config)
         res.ok = cmp.same
@@ -4752,6 +5410,466 @@ func runSelftest() -> Int32 {
           "recover：目标文件已存在时另起名字，不覆盖")
     check(Args(["x", "recover", "a b.jsonl", "--out", "d", "--keep-progress"]).positional == ["a b.jsonl"]
           && Args(["x", "export", "--out", "d", "--keep-progress"]).flags.contains("keep-progress"), "命令行：位置参数和新开关")
+    // ── 增量备份（--update）──
+    func um(_ minute: Int, _ text: String, _ type: String = "text", dated: Bool = true) -> Message {
+        let d = cal.date(byAdding: .minute, value: minute, to: now)!
+        return Message(index: 0, time: dated ? isoString(d, cal) : "", timeSource: dated ? "exact" : "", sender: "other", senderName: "小张",
+                       type: type, content: text, date: dated ? d : nil)
+    }
+    func sameMsgs(_ a: [Message], _ b: [Message]) -> Bool {
+        return a.count == b.count && zip(a, b).allSatisfy { csvLine($0, withConf: true) == csvLine($1, withConf: true) && $0.date == $1.date }
+    }
+    func writeExport(_ path: String, _ msgs: [Message], chat: String, extra: [(String, String)] = [], numbered: Bool = true) {
+        var out = msgs
+        if numbered {
+            let first = Int(extra.first { $0.0 == "first_index" }?.1 ?? "1") ?? 1
+            for i in out.indices { out[i].index = first + i }
+        }
+        var st = quietStats(complete: true, gaps: 0)
+        st.metaExtra = extra
+        let meta = exportMeta(chatName: chat, now: now, calendar: cal, stats: st, count: out.count)
+        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: path, contents: Data(renderJSON(out, meta: meta).utf8))
+    }
+    // 一段 60 条的对话：每分钟一到两条，夹着图片和动画表情；相邻两条的正文差别很大（不会被当成同一条的两次识别结果）
+    let talkWords = ["今天天气", "晚上吃饭", "周末爬山", "项目进度", "电影不错", "记得带伞", "路上堵车"]
+    var talk: [Message] = []
+    for i in 0..<60 {
+        if i == 20 {
+            talk.append(um(i * 2 / 3, "[动画表情]", "sticker"))
+        } else if i == 33 {
+            talk.append(um(i * 2 / 3, "[图片]", "image"))
+        } else {
+            talk.append(um(i * 2 / 3, "第\(i)句话，内容是" + talkWords[i % 7] + talkWords[(i * 3 + 1) % 7] + "\(i * 7919 % 1000)"))
+        }
+    }
+    let oldTalk = Array(talk[0..<40])
+
+    // 1. 对齐
+    let al1 = alignWithPrevious(old: oldTalk, new: Array(talk[15..<60]))
+    check(al1.connected && al1.cut == 25 && al1.matched == 25 && al1.unmatchedOldTail == 0 && al1.unmatchedOverlap == 0,
+          "增量对齐：两次采集完全相同时，接点正好在上次备份的最后一条之后")
+    var noisy = Array(talk[15..<60])
+    noisy[3].content = noisy[3].content.replacingOccurrences(of: "内容", with: "内客")           // 错一个字
+    noisy[10].content = noisy[10].content.replacingOccurrences(of: "，", with: "，\n ")          // 折行位置不同
+    noisy[24].content = noisy[24].content.replacingOccurrences(of: "话", with: "活")             // 上次备份的最后一条错一个字
+    noisy[5] = um(20 * 2 / 3, "[图片]", "image")                                                // 动画表情被认成了图片
+    noisy[18].senderName = "小弓"                                                               // 昵称不参与比对
+    let al2 = alignWithPrevious(old: oldTalk, new: noisy)
+    check(al2.connected && al2.cut == 25 && al2.matched == 25, "增量对齐：错一两个字、折行位置不同、动画表情和图片互换、昵称不同，接点不变")
+    let al3 = alignWithPrevious(old: Array(talk[0..<38]) + [um(40, "好的"), um(40, "好的")],
+                                new: Array(talk[20..<38]) + [um(40, "好的"), um(40, "好的"), um(40, "好的"), um(41, "行")])
+    check(al3.connected && al3.cut == 20, "增量对齐：边界那一分钟连着几条相同的短消息，多出来的那条算新增")
+    let fresh2 = [um(100, "新来的第一条"), um(101, "新来的第二条")]
+    let al4 = alignWithPrevious(old: oldTalk, new: Array(talk[10..<37]) + fresh2)
+    check(al4.connected && al4.cut == 27 && al4.unmatchedOldTail == 3, "增量对齐：上次备份的最后 3 条之后被撤回，仍然接得上，并报出没对上的条数")
+    let al5 = alignWithPrevious(old: oldTalk, new: Array(talk[10..<29]) + fresh2)
+    check(!al5.connected && !al5.reason.isEmpty, "增量对齐：上次备份的最后 10 条以上都找不到时，不算接上")
+    let al6 = alignWithPrevious(old: oldTalk, new: Array(talk[10..<30]) + Array(talk[31..<40]) + fresh2)
+    check(al6.connected && al6.cut == 29 && al6.matched == 29 && al6.unmatchedOldTail == 0, "增量对齐：上次备份中间有一条之后被撤回")
+    var undatedOld = oldTalk
+    undatedOld[35].date = nil
+    undatedOld[39].date = nil
+    var undatedNew = Array(talk[15..<40]) + fresh2
+    undatedNew[7].date = nil
+    let al7 = alignWithPrevious(old: undatedOld, new: undatedNew)
+    check(al7.connected && al7.cut == 25, "增量对齐：有的消息没读出时间")
+    let unrelated = (15..<60).map { um($0 * 2 / 3, "完全是另一个会话里的内容\($0 * 31 % 977)") }
+    let al8 = alignWithPrevious(old: oldTalk, new: unrelated)
+    let al9 = alignWithPrevious(old: oldTalk, new: (0..<30).map { um(500 + $0, "很久以后的消息\($0)") })
+    check(!al8.connected && !al9.connected, "增量对齐：不相干的两段、采集没到上次备份的位置，都不算接上")
+    let al10 = alignWithPrevious(old: oldTalk, new: Array(talk[10..<40]))
+    check(al10.connected && al10.cut == 30, "增量对齐：没有新增时，接点在新采集的最后")
+    let al11 = alignWithPrevious(old: Array(talk[0..<2]), new: Array(talk[0..<2]) + fresh2)
+    check(al11.connected && al11.cut == 2, "增量对齐：上次备份只有两条消息")
+    let al12 = alignWithPrevious(old: Array(talk[0..<39]) + [um(40, "好")], new: Array(talk[20..<39]) + [um(40, "好"), um(40, "嗯")])
+    let al13 = alignWithPrevious(old: Array(talk[0..<39]) + [um(40, "哈")], new: Array(talk[20..<39]) + [um(40, "嗯")])
+    check(al12.connected && al12.cut == 20 && al13.connected && al13.cut == 19 && al13.unmatchedOldTail == 1,
+          "增量对齐：一个字的消息要求完全相同（上次的最后一条被撤回、同一分钟来了另一条一个字的消息，不会被当成同一条）")
+    let al14 = alignWithPrevious(old: oldTalk, new: Array(talk[38..<40]) + fresh2)
+    var sparse = unrelated
+    sparse[2] = talk[5]
+    sparse[20] = talk[22]
+    sparse[40] = talk[38]
+    let al15 = alignWithPrevious(old: oldTalk, new: sparse)
+    check(!al14.connected && al14.matched == 2 && !al15.connected && al15.matched == 3,
+          "增量对齐：只对上两条、或者对上的几条隔得很远，都不算接上")
+    // 上次备份末尾那一分钟里有 100 条消息：对齐范围自动放宽
+    func burstText(_ i: Int) -> String {
+        return "第\(i)条" + String(i &* 2654435761 % 1000000007) + String((i + 11) &* 40503 % 999983)
+    }
+    let burstNew = (0..<25).map { um(-30 + $0, "更早的" + burstText($0 + 500)) } + (0..<100).map { um(0, burstText($0)) }
+        + (0..<5).map { um(3 + $0, "之后的" + burstText($0 + 900)) }
+    let burstOld = Array(burstNew[85..<125])
+    let burstUse = updateHeadCount(dates: burstNew.map { $0.date }, anchor: now)
+    let al16 = alignWithPrevious(old: burstOld, new: Array(burstNew.prefix(burstUse)))
+    check(burstUse == 130 && al16.connected && al16.cut == 125 && !alignWithPrevious(old: burstOld, new: Array(burstNew.prefix(80))).connected
+          && updateHeadCount(dates: Array(talk[15..<60]).map { $0.date }, anchor: talk[37].date!) == 45
+          && updateHeadCount(dates: (0..<300).map { um($0, "x").date }, anchor: now) == 80
+          && updateHeadCount(dates: (0..<300).map { um($0, "x").date }, anchor: um(100, "x").date!) == 113
+          && updateHeadCount(dates: [nil, nil], anchor: now) == 2,
+          "增量对齐：上次备份末尾那一分钟里消息特别多时，参与对齐的范围自动放宽")
+    let k1 = "一二三四五六七八九十"
+    check(!sameForAlign(um(5, k1), k1, um(6, k1), k1) && sameForAlign(um(5, k1), k1, um(5, "一二三四五六七八九拾"), "一二三四五六七八九拾")
+          && !sameForAlign(um(5, k1), k1, um(5, "一二三四五六甲乙丙丁"), "一二三四五六甲乙丙丁")
+          && sameForAlign(um(5, "[图片]", "image"), "[图片]", um(5, "[动画表情]", "sticker"), "[动画表情]")
+          && alignText(um(0, "a b\n c\t d")) == "abcd",
+          "增量对齐：单条比较的规则（同一分钟、正文三成以内的差异、图片类互认、去掉空白）")
+
+    // 2. 性质测试：随机对话随机切成「上次备份 + 之后新增」，重新采集的那份带扰动，接点必须正好在切口上
+    func perturbed(_ m: Message, _ s: inout UInt64) -> Message {
+        var out = m
+        switch rnd(&s, 16) {
+        case 0:
+            if m.type == "sticker" {
+                out.type = "image"
+                out.content = "[图片]"
+            } else if m.type == "image" {
+                out.type = "sticker"
+                out.content = "[动画表情]"
+            }
+        case 1:
+            if m.type == "text" && m.content.count >= 4 {
+                var chars = Array(m.content)
+                chars[rnd(&s, chars.count)] = "错"
+                out.content = String(chars)
+            }
+        case 2:
+            if m.type == "text" && m.content.count >= 6 {
+                var chars = Array(m.content)
+                chars.insert("\n", at: 1 + rnd(&s, chars.count - 1))
+                out.content = String(chars)
+            }
+        default:
+            break
+        }
+        return out
+    }
+    var propFailed: [Int] = []
+    for trial in 0..<300 {
+        var s = UInt64(trial) &* 104729 &+ 17
+        let count = 30 + rnd(&s, 150)
+        var stream: [Message] = []
+        var minute = 0
+        for i in 0..<count {
+            if rnd(&s, 4) != 0 { minute += rnd(&s, 3) }      // 同一分钟里常有好几条
+            switch rnd(&s, 12) {
+            case 0: stream.append(um(minute, "[图片]", "image"))
+            case 1: stream.append(um(minute, "[动画表情]", "sticker"))
+            case 2: stream.append(um(minute, ["好", "嗯", "好的", "哈哈", "行"][rnd(&s, 5)]))
+            case 3: stream.append(um(minute, "这一条没读出时间，编号\(i * 7 + 3)", dated: false))
+            default: stream.append(um(minute, "消息\(i)：" + String(repeating: "内容", count: 1 + rnd(&s, 8)) + "\(rnd(&s, 100000))"))
+            }
+        }
+        let split = 1 + rnd(&s, count - 1)
+        let start = max(0, split - (22 + rnd(&s, 40)))
+        var reread = Array(stream[start...])
+        for k in reread.indices { reread[k] = perturbed(reread[k], &s) }
+        let ar = alignWithPrevious(old: Array(stream[max(0, split - kUpdateTailCount)..<split]), new: Array(reread.prefix(kUpdateHeadCount)))
+        if !(ar.connected && ar.cut == split - start) { propFailed.append(trial) }
+    }
+    check(propFailed.isEmpty, "增量对齐（300 份随机对话）：上次备份 + 增量 恰好等于完整的对话，不重不漏（失败 \(propFailed.prefix(5))）")
+
+    // 3. 读上次导出的末尾
+    let updDir = tmpRoot + "/updfiles"
+    var exported: [Message] = []
+    for i in 0..<100 {
+        var m = um(i, i == 97 ? "带\"引号\"、\\反斜杠\n和换行，逗号, {花括号} [方括号]" : "正文\(i)")
+        if i == 5 {
+            m.sender = "me"
+            m.senderName = "阿青"
+        }
+        if i % 3 == 0 { m.conf = 0.5 }
+        exported.append(m)
+        if i == 95 || i == 99 { exported.append(gapMarkerMessage()) }
+    }
+    for i in exported.indices { exported[i].index = i + 1 }
+    writeExport(updDir + "/a.json", exported, chat: "小张")
+    let rdA = readExportFile(path: updDir + "/a.json", tailCount: 40)
+    let rawA = (try? Data(contentsOf: URL(fileURLWithPath: updDir + "/a.json"))) ?? Data()
+    let rdWhole = readExportWhole(rawA, tailCount: 40)
+    check(rdA != nil && sameMsgs(rdA!.tail, Array(exported.suffix(42))) && rdA!.lastIndex == 102 && rdA!.ownName == "阿青"
+          && (rdA!.meta["chat"] as? String) == "小张" && (rdA!.meta["message_count"] as? Int) == 102
+          && readExportByLines(rawA, tailCount: 40) != nil
+          && rdWhole != nil && sameMsgs(rdWhole!.tail, rdA!.tail) && rdWhole!.lastIndex == 102 && rdWhole!.ownName == "阿青",
+          "增量：按行读出上次导出的末尾（含特殊字符、缺口标记；自己的昵称在更前面也能找到），和整份解析的结果相同")
+    // 被别的工具重新排过版的 JSON：按行读不了，退回整份解析
+    if let obj = try? JSONSerialization.jsonObject(with: rawA), let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted]) {
+        FileManager.default.createFile(atPath: updDir + "/pretty.json", contents: pretty)
+    }
+    let rdPretty = readExportFile(path: updDir + "/pretty.json", tailCount: 40)
+    let rawPretty = (try? Data(contentsOf: URL(fileURLWithPath: updDir + "/pretty.json"))) ?? Data()
+    check(readExportByLines(rawPretty, tailCount: 40) == nil && rdPretty != nil && sameMsgs(rdPretty!.tail, rdA!.tail) && rdPretty!.lastIndex == 102,
+          "增量：JSON 被重新排过版时退回整份解析")
+    writeExport(updDir + "/one.json", [um(3, "只有一条")], chat: "小张")
+    writeExport(updDir + "/none.json", [], chat: "小张")
+    let rdOne = readExportFile(path: updDir + "/one.json", tailCount: 40)
+    let rdNone = readExportFile(path: updDir + "/none.json", tailCount: 40)
+    check(rdOne?.tail.count == 1 && rdOne?.lastIndex == 1 && rdOne?.ownName == nil && rdNone != nil && rdNone!.tail.isEmpty && rdNone!.lastIndex == 0
+          && loadUpdateBase(path: updDir + "/none.json") == nil && loadUpdateBase(path: updDir + "/one.json")?.tail.count == 1
+          && loadUpdateBase(path: updDir + "/不存在.json") == nil,
+          "增量：只有一条消息、一条都没有的导出")
+    check(parseISOTime("2026-12-09T20:56:00+08:00") != nil && parseISOTime("2026-12-09T20:56:00+08:00") == parseISOTime("2026-12-09T07:56:00-05:00")
+          && parseISOTime(isoString(now, cal)) == now && parseISOTime("") == nil && parseISOTime("乱写的") == nil,
+          "增量：时间按绝对时刻比较，时区写法不同的同一时刻算相同")
+
+    // 4. 选哪一份当基准；增量文件成链
+    let pickDir = tmpRoot + "/updpick"
+    let chain1 = (0..<50).map { um($0, "第一份里的第\($0)条") }
+    let chain2 = (0..<5).map { um(60 + $0, "增量里的第\($0)条") }
+    writeExport(pickDir + "/小张_20261201.json", chain1, chat: "小张")
+    writeExport(pickDir + "/小张_20261204_update2.json", chain2, chat: "小张",
+                extra: [("update_of", jsonString("小张_20261201.json")), ("first_index", "51")])
+    writeExport(pickDir + "/小张_part-101010_20261205.json", (0..<8).map { um(200 + $0, "分段文件\($0)") }, chat: "小张")
+    writeExport(pickDir + "/小张_recovered_20261203.json", (0..<30).map { um($0, "恢复出来的\($0)") }, chat: "小张")
+    writeExport(pickDir + "/小张_工作_20261206.json", (0..<8).map { um(300 + $0, "另一个会话\($0)") }, chat: "小张_工作")
+    writeExport(pickDir + "/小张_20261207.json", (0..<8).map { um(400 + $0, "文件名一样但会话名不同\($0)") }, chat: "别人")
+    FileManager.default.createFile(atPath: pickDir + "/小张_20261208.json", contents: Data("这不是 JSON".utf8))
+    let picked = findUpdateBase(outDir: pickDir, chatName: "小张")
+    check(picked?.fileName == "小张_20261204_update2.json" && picked?.lastIndex == 55 && picked?.tail.count == 40
+          && picked?.tail.first?.content == "第一份里的第15条" && picked?.tail.last?.content == "增量里的第4条"
+          && findUpdateBase(outDir: pickDir, chatName: "小张_工作")?.fileName == "小张_工作_20261206.json"
+          && findUpdateBase(outDir: pickDir, chatName: "没有这个会话") == nil,
+          "增量：在全量、分段、恢复出来的、别的会话的文件里选对基准；增量文件不足 40 条时顺着链往前补")
+    // 从主聊天窗口采集的导出（时间是近似值）不能当基准：自动找时跳过，明确指定时报错
+    var approx = (0..<8).map { um(600 + $0, "主窗口采的\($0)") }
+    for i in approx.indices { approx[i].timeSource = "separator" }
+    writeExport(pickDir + "/小张_20261209.json", approx, chat: "小张")
+    check(findUpdateBase(outDir: pickDir, chatName: "小张")?.fileName == "小张_20261204_update2.json"
+          && { if case .failed = resolveUpdateBase(Args(["x", "export", "--update-from", pickDir + "/小张_20261209.json"]), outDir: pickDir, chatName: "小张") { return true } else { return false } }(),
+          "增量：从主聊天窗口采集的导出（时间是近似值）不当基准")
+    // 会话名是兜底的 chat（没读出窗口标题）时不自动找：目录里叫 chat_… 的文件可能是任何一个会话的
+    writeExport(pickDir + "/chat_20261202.json", (0..<8).map { um(700 + $0, "不知道是哪个会话的\($0)") }, chat: "chat")
+    check(findUpdateBase(outDir: pickDir, chatName: "chat") != nil
+          && { if case .failed = resolveUpdateBase(Args(["x", "export", "--update"]), outDir: pickDir, chatName: "chat") { return true } else { return false } }()
+          && { if case .base = resolveUpdateBase(Args(["x", "export", "--update-from", pickDir + "/chat_20261202.json"]), outDir: pickDir, chatName: "chat") { return true } else { return false } }(),
+          "增量：没读出会话名时不自动找上次的导出，只接受 --update-from")
+    writeExport(pickDir + "/小张_20261201.json", Array(chain1.prefix(49)), chat: "小张")   // 上一份被别的导出覆盖了，序号接不上
+    check(loadUpdateBase(path: pickDir + "/小张_20261204_update2.json")?.tail.count == 5, "增量：链上的上一份序号接不上时不再往前补")
+    check(isUpdateBaseName("小张_20261201.json", chatName: "小张") && isUpdateBaseName("小张_recovered2_20261201.json", chatName: "小张")
+          && isUpdateBaseName("小张_20261201_update.json", chatName: "小张") && isUpdateBaseName("小张_20261201_update12.json", chatName: "小张")
+          && isUpdateBaseName("a.b(c)_20261201.json", chatName: "a.b(c)")
+          && !isUpdateBaseName("小张_part-101010_20261205.json", chatName: "小张") && !isUpdateBaseName("小张_工作_20261206.json", chatName: "小张")
+          && !isUpdateBaseName("小张_20261201.csv", chatName: "小张") && !isUpdateBaseName("小张_2026120.json", chatName: "小张")
+          && !isUpdateBaseName("x小张_20261201.json", chatName: "小张") && !isUpdateBaseName("小张_update.progress.jsonl", chatName: "小张")
+          && !isUpdateBaseName("aXb(c)_20261201.json", chatName: "a.b(c)"),
+          "增量：哪些文件名算这个会话的导出")
+
+    // 5. 停止规则和锚点
+    var stopRule = UpdateStop(anchor: now)
+    stopRule.see(cal.date(byAdding: .year, value: -3, to: now)!)            // 一条日期被识别成三年前
+    stopRule.see(now)
+    stopRule.see(cal.date(byAdding: .minute, value: 5, to: now)!)
+    let oneBogus = stopRule.reached || stopRule.older != 1
+    for k in 1...20 { stopRule.see(cal.date(byAdding: .minute, value: -k, to: now)!) }
+    let at21 = stopRule.reached
+    stopRule.see(cal.date(byAdding: .minute, value: -30, to: now)!)
+    check(!oneBogus && !at21 && stopRule.reached, "增量：数到 22 条比上次备份更早的消息才停，一条日期识别错不会提前停")
+    var futureTail = (0..<40).map { um($0, "正常的第\($0)条") }
+    let bogus = cal.date(byAdding: .year, value: 2, to: now)!
+    futureTail[39].date = bogus
+    futureTail[39].time = isoString(bogus, cal)
+    writeExport(updDir + "/future.json", futureTail, chat: "小张")
+    check(loadUpdateBase(path: updDir + "/future.json")?.anchor == futureTail[37].date, "增量：上次备份最后一条的日期错到两年后，锚点时间不受影响")
+    check({ if case .none = resolveUpdateBase(Args(["x", "export"]), outDir: pickDir, chatName: "小张") { return true } else { return false } }()
+          && { if case .failed = resolveUpdateBase(Args(["x", "export", "--update", "--since", "2026-01-01"]), outDir: pickDir, chatName: "小张") { return true } else { return false } }()
+          && { if case .failed = resolveUpdateBase(Args(["x", "export", "--update", "--max-messages", "5"]), outDir: pickDir, chatName: "小张") { return true } else { return false } }()
+          && { if case .failed = resolveUpdateBase(Args(["x", "export", "--update", "旧文件.json"]), outDir: pickDir, chatName: "小张") { return true } else { return false } }()
+          && { if case .failed = resolveUpdateBase(Args(["x", "export", "--update", "--from-current"]), outDir: pickDir, chatName: "小张") { return true } else { return false } }()
+          && { if case .failed = resolveUpdateBase(Args(["x", "export", "--update", "--verify-stream"]), outDir: pickDir, chatName: "小张") { return true } else { return false } }()
+          && { if case .failed = resolveUpdateBase(Args(["x", "export", "--update", "--source", "main"]), outDir: pickDir, chatName: "小张") { return true } else { return false } }()
+          && { if case .base = resolveUpdateBase(Args(["x", "export", "--update", "--source", "ocr"]), outDir: pickDir, chatName: "小张") { return true } else { return false } }()
+          && { if case .failed = resolveUpdateBase(Args(["x", "export", "--update"]), outDir: pickDir, chatName: "chat") { return true } else { return false } }()
+          && { if case .failed = resolveUpdateBase(Args(["x", "export", "--update"]), outDir: pickDir, chatName: "没有这个会话") { return true } else { return false } }()
+          && { if case .failed = resolveUpdateBase(Args(["x", "export", "--update-from", pickDir + "/没有.json"]), outDir: pickDir, chatName: "小张") { return true } else { return false } }()
+          && { if case .base(let b) = resolveUpdateBase(Args(["x", "export", "--update"]), outDir: pickDir, chatName: "小张") { return b.lastIndex == 55 } else { return false } }()
+          && { if case .base(let b) = resolveUpdateBase(Args(["x", "export", "--update-from", pickDir + "/小张_recovered_20261203.json"]), outDir: pickDir, chatName: "小张") { return b.lastIndex == 30 } else { return false } }(),
+          "增量：--update / --update-from 的参数检查")
+    check(exportArgsProblem(Args(["x", "export"])) == nil && exportArgsProblem(Args(["x", "export", "--update"])) == nil
+          && exportArgsProblem(Args(["x", "export", "--since", "2026-01-01", "--max-messages", "20"])) == nil
+          && exportArgsProblem(Args(["x", "export", "--update", "--since", "2026-01-01"])) != nil
+          && exportArgsProblem(Args(["x", "export", "--update-from", pickDir + "/没有.json"])) != nil
+          && exportArgsProblem(Args(["x", "export", "--since", "去年"])) != nil
+          && exportArgsProblem(Args(["x", "export", "--max-messages", "0"])) != nil
+          && exportArgsProblem(Args(["x", "export", "--max-messages", "abc"])) != nil,
+          "参数：不碰微信就能发现的问题在最前面检查")
+
+    // 6. 消息都在内存里的收尾（直接读界面模式走这条路）
+    do {
+        let dir = tmpRoot + "/updmem"
+        writeExport(dir + "/小张_20261201.json", oldTalk, chat: "小张")
+        func updateFiles() -> [String] {
+            return ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).filter { $0.hasSuffix(".json") && $0 != "小张_20261201.json" }.sorted()
+        }
+        var memOK = false
+        if let b = loadUpdateBase(path: dir + "/小张_20261201.json") {
+            let st = quietStats(complete: false, gaps: 1)
+            // 新采集：上次备份的后 28 条 + 一个缺口标记 + 20 条新的
+            let captured = Array(talk[12..<40]) + [gapMarkerMessage()] + Array(talk[40..<60])
+            let c1 = finishUpdate(msgs: captured, base: b, reachedBase: true, stats: st, chatName: "小张", outBase: dir + "/小张", now: now, calendar: cal,
+                                  partialPath: dir + "/小张.partial.jsonl", savePartial: {})
+            let f1 = updateFiles()
+            let r1 = f1.first.flatMap { readExportFile(path: dir + "/" + $0, tailCount: 100) }
+            var want = [gapMarkerMessage()] + Array(talk[40..<60])
+            for i in want.indices { want[i].index = 41 + i }
+            let first = c1 == 0 && f1.count == 1 && f1[0].hasSuffix("_update.json") && r1 != nil && sameMsgs(r1!.tail, want)
+                && (r1!.meta["first_index"] as? Int) == 41 && (r1!.meta["update_of"] as? String) == "小张_20261201.json"
+                && (r1!.meta["complete"] as? Bool) == true && (r1!.meta["gaps"] as? Int) == 1 && (r1!.meta["message_count"] as? Int) == 21
+            // 没有新增：不写文件
+            let c2 = finishUpdate(msgs: Array(talk[12..<40]), base: b, reachedBase: true, stats: st, chatName: "小张", outBase: dir + "/小张", now: now,
+                                  calendar: cal, partialPath: dir + "/小张.partial.jsonl", savePartial: {})
+            let none = c2 == 0 && updateFiles() == f1
+            // 接不上：写成分段文件，退出码 3
+            let c3 = finishUpdate(msgs: unrelated, base: b, reachedBase: true, stats: st, chatName: "小张", outBase: dir + "/小张", now: now,
+                                  calendar: cal, partialPath: dir + "/小张.partial.jsonl", savePartial: {})
+            let f3 = updateFiles().filter { $0.contains("_part-") }
+            let r3 = f3.first.flatMap { readExportFile(path: dir + "/" + $0, tailCount: 100) }
+            let part = c3 == 3 && f3.count == 1 && r3 != nil && r3!.tail.count == unrelated.count && r3!.tail.first?.index == 1
+                && (r3!.meta["complete"] as? Bool) == false && r3!.meta["update_of"] == nil
+                && findUpdateBase(outDir: dir, chatName: "小张")?.fileName == f1.first
+            memOK = first && none && part
+        }
+        check(memOK, "增量（消息在内存里的收尾）：只写出新增的、序号接上；没有新增不写文件；接不上写成分段文件且不会被当成基准")
+    }
+
+    // 7. 端到端：合成长图上先全量、再增量
+    func withNewer(_ old: [SynMsg], _ n: Int, seed: UInt64, tag: String, onlyName: String? = nil) -> [SynMsg] {
+        var fresh = synDoc(n, seed: seed)
+        for i in fresh.indices {
+            fresh[i].texts = fresh[i].texts.map { (w: $0.w, text: tag + $0.text) }
+            if let nm = onlyName { fresh[i].name = nm }
+        }
+        var all = fresh + old
+        var y = 12
+        for i in all.indices {
+            all[i].top = y
+            y += all[i].height
+        }
+        return all
+    }
+    func increment(_ r: SynResult) -> [Message] {
+        return readExportFile(path: r.jsonPath, tailCount: 100_000)?.tail ?? []
+    }
+    let e2eDir = tmpRoot + "/upd"
+    try? FileManager.default.createDirectory(atPath: e2eDir, withIntermediateDirectories: true)
+    let docA = synDoc(70, seed: 5)
+    FileManager.default.createFile(atPath: e2eDir + "/小张_20261201.json", contents: synA.json)
+    let baseA = loadUpdateBase(path: e2eDir + "/小张_20261201.json")
+    check(baseA != nil && baseA!.lastIndex == 70 && baseA!.tail.count == 40 && baseA!.ownName == "阿青" && baseA!.chat == "小张",
+          "增量（合成长图）：读出全量导出的末尾")
+    if let b = baseA {
+        // 上面多了 15 条新消息
+        let docB = withNewer(docA, 15, seed: 31, tag: "新")
+        let fullB = syntheticRun(docB, dateShift: 15)
+        let incB = syntheticRun(docB, dateShift: 15, update: b, outBase: e2eDir + "/小张")
+        let gotB = increment(incB)
+        check(fullB.ok && fullB.msgs.count == 85 && incB.connected && incB.code == 0 && incB.jsonPath.hasSuffix("_update.json")
+              && gotB.count == 15 && gotB.first?.index == 71 && gotB.last?.index == 85 && sameMsgs(gotB, Array(fullB.msgs.suffix(15)))
+              && incB.total < 60,
+              "增量（合成长图，新增 15 条）：增量文件恰好是新增的 15 条，序号 71～85，内容和全量导出里的这 15 条相同；没有采完整个会话就停了")
+        let metaB = readExportFile(path: incB.jsonPath, tailCount: 1)?.meta ?? [:]
+        check((metaB["update_of"] as? String) == "小张_20261201.json" && (metaB["first_index"] as? Int) == 71 && (metaB["complete"] as? Bool) == true
+              && (metaB["message_count"] as? Int) == 15 && (metaB["gaps"] as? Int) == 0
+              && FileManager.default.fileExists(atPath: String(incB.jsonPath.dropLast(5)) + ".csv"),
+              "增量（合成长图）：增量文件的元数据")
+        // 没有新增
+        let incNone = syntheticRun(docA, update: b, outBase: e2eDir + "/小张")
+        check(incNone.nothingNew && incNone.connected && incNone.jsonPath.isEmpty, "增量（合成长图）：没有新消息时不写文件")
+        // 指错了旧文件：对不上，写成分段文件
+        var wrongDoc = synDoc(40, seed: 77)
+        for i in wrongDoc.indices { wrongDoc[i].texts = wrongDoc[i].texts.map { (w: $0.w, text: "别的会话" + $0.text) } }
+        let wrongRun = syntheticRun(wrongDoc)
+        FileManager.default.createFile(atPath: tmpRoot + "/wrong_20261201.json", contents: wrongRun.json)
+        var wrongOK = false
+        if let wb = loadUpdateBase(path: tmpRoot + "/wrong_20261201.json") {
+            let incWrong = syntheticRun(docB, dateShift: 15, update: wb, outBase: e2eDir + "/小张")
+            let metaW = readExportFile(path: incWrong.jsonPath, tailCount: 1)?.meta ?? [:]
+            wrongOK = !incWrong.connected && incWrong.code == 3 && incWrong.jsonPath.contains("_part-") && (metaW["complete"] as? Bool) == false
+                && metaW["update_of"] == nil && incWrong.notes.contains { $0.contains("没能和上次的备份") }
+        }
+        check(wrongOK, "增量（合成长图）：指错了旧文件时判为没接上，写成分段文件，退出码 3")
+        // 没采到上次备份的位置就停了
+        let incShort = syntheticRun(docB, stopAfterFrames: 2, dateShift: 15, update: b, outBase: e2eDir + "/小张")
+        check(!incShort.connected && incShort.code == 3 && incShort.jsonPath.contains("_part-")
+              && incShort.notes.contains { $0.contains("到达上次备份的位置之前就停了") },
+              "增量（合成长图）：没采到上次备份的位置就停下时，写成分段文件")
+        // 没跑完的增量留下的进度文件：recover 恢复成分段文件
+        _ = recovered(incShort.journal, "rec5")
+        let rec5 = ((try? FileManager.default.contentsOfDirectory(atPath: tmpRoot + "/rec5")) ?? []).filter { $0.hasSuffix(".json") }
+        check(rec5.count == 1 && rec5[0].contains("_part-") && !isUpdateBaseName(rec5[0], chatName: "小张"),
+              "增量：recover 没跑完的增量留下的进度文件，得到的是分段文件")
+        // 再过一阵又多了 8 条：自动找到上一份增量文件接着往下，序号 86～93
+        let docD = withNewer(docB, 8, seed: 33, tag: "再新")
+        let nextBase = findUpdateBase(outDir: e2eDir, chatName: "小张")
+        var chainOK = false
+        if let nb = nextBase {
+            let fullD = syntheticRun(docD, dateShift: 23)
+            let incD = syntheticRun(docD, dateShift: 23, update: nb, outBase: e2eDir + "/小张")
+            let gotD = increment(incD)
+            chainOK = nb.fileName == (incB.jsonPath as NSString).lastPathComponent && nb.lastIndex == 85 && nb.tail.count == 40
+                && incD.connected && incD.jsonPath.hasSuffix("_update2.json") && gotD.count == 8 && gotD.first?.index == 86 && gotD.last?.index == 93
+                && sameMsgs(gotD, Array(fullD.msgs.suffix(8)))
+        }
+        check(chainOK, "增量（合成长图）：第二次增量自动接在第一次的增量文件后面（分段文件不会被选中），序号 86～93")
+    }
+    // 接点处正好有一段没采到（一步滚过了头）：增量开头要有缺口标记
+    if let b = baseA {
+        var gapDoc: [SynMsg]?
+        var gapNew = 0
+        search: for seed in 50..<120 {
+            for k in 4...12 {
+                let d = withNewer(docA, k, seed: UInt64(seed), tag: "缺")
+                if d[k].top > 610 && d[k].top < 700 {      // 第一屏是 0～583，下一屏从 753 开始：接点落在没采到的那一段里
+                    gapDoc = d
+                    gapNew = k
+                    break search
+                }
+            }
+        }
+        var gapOK = false
+        try? FileManager.default.createDirectory(atPath: tmpRoot + "/updgap", withIntermediateDirectories: true)
+        if let d = gapDoc {
+            let inc = syntheticRun(d, jumpAtFrame: 1, dateShift: gapNew, update: b, outBase: tmpRoot + "/updgap/小张")
+            let got = increment(inc)
+            let meta = readExportFile(path: inc.jsonPath, tailCount: 1)?.meta ?? [:]
+            gapOK = inc.connected && inc.code == 0 && got.count >= 2 && got.count <= gapNew && got[0].type == "gap" && got[0].index == 71
+                && got.dropFirst().allSatisfy { $0.type != "gap" && $0.date != nil && $0.date! > b.anchor } && (meta["gaps"] as? Int) == 1
+                && (meta["first_index"] as? Int) == 71 && inc.notes.contains { $0.contains("没有找到") }
+        }
+        check(gapOK, "增量（合成长图）：上次备份的最后一条和第一条新增之间有一段没采到时，增量开头有缺口标记，并提示核对")
+    }
+    // 没采到的那一段落在和上次备份重叠的部分里：不影响增量，也不计入增量文件的缺口数
+    if let b = baseA {
+        let docG = withNewer(docA, 15, seed: 31, tag: "新")
+        var overlapGapOK = false
+        for frame in 4...9 where !overlapGapOK {
+            let inc = syntheticRun(docG, jumpAtFrame: frame, dateShift: 15, update: b, outBase: tmpRoot + "/updgap/小张")
+            let got = increment(inc)
+            // 采集过程中确实出现了一处缺口，而且 15 条新增都采到了（缺口在更早的部分）
+            guard inc.gaps == 1, inc.connected, got.filter({ $0.type != "gap" }).count == 15 else { continue }
+            let meta = readExportFile(path: inc.jsonPath, tailCount: 1)?.meta ?? [:]
+            overlapGapOK = inc.code == 0 && got.count == 15 && got.first?.index == 71 && got.last?.index == 85 && (meta["gaps"] as? Int) == 0
+            break
+        }
+        check(overlapGapOK, "增量（合成长图）：缺口落在和上次备份重叠的部分里时，增量照常写出，缺口数为 0")
+    }
+    // 增量里只有自己在说话：沿用上次备份里自己的昵称
+    do {
+        var docF = synDoc(60, seed: 41)
+        for i in 0..<45 { docF[i].name = "阿青" }
+        let fullF = syntheticRun(docF)
+        let dir = tmpRoot + "/updme"
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: dir + "/小张_20261201.json", contents: fullF.json)
+        var meOK = false
+        if let b = loadUpdateBase(path: dir + "/小张_20261201.json") {
+            let incF = syntheticRun(withNewer(docF, 5, seed: 42, tag: "新", onlyName: "阿青"), dateShift: 5, update: b, outBase: dir + "/小张")
+            let got = increment(incF)
+            meOK = b.ownName == "阿青" && incF.connected && got.count == 5 && got.allSatisfy { $0.sender == "me" && $0.senderName == "阿青" }
+        }
+        check(meOK, "增量（合成长图）：增量里只有自己发言时，sender 仍然是 me（沿用上次备份里自己的昵称）")
+    }
+
     // 8. 进度文件写不进去（用进程的文件大小上限模拟磁盘满）：文件截回上一批末尾，这一批留到下次重试，
     //    连续三次失败才要求停止；恢复之后补写，最终文件和从没失败过的逐字节相同
     do {
@@ -4836,6 +5954,7 @@ default:
       swift wechat_ui_export.swift selftest              逻辑自测（不需要微信）
       swift wechat_ui_export.swift probe [--show-text]   探测微信窗口的界面结构
       swift wechat_ui_export.swift export [--name 名称] [--max-messages N] [--since yyyy-MM-dd] [--out 目录]
+      swift wechat_ui_export.swift export --update       增量备份：只导出上次备份之后的消息
       swift wechat_ui_export.swift recover <进度文件>     把截图识别模式留下的进度文件转成 CSV / JSON
     详细选项见文件开头的注释。
     """)

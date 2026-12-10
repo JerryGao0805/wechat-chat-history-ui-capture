@@ -657,15 +657,25 @@ struct ListInfo {
 
 /// 微信在某些账号下不向辅助功能接口暴露界面内容：窗口下面只有标题栏的几个按钮。
 /// 数一数各窗口里的节点，不到 limit 个就认为界面被隐藏了（正常的聊天窗口有几十个以上）。
+/// 按每个窗口的节点数判断界面是不是读不到。读不到的账号下每个窗口只有标题栏的几个节点（实测 3～6 个），
+/// 能读到时主窗口有几十个以上。必须按窗口分别看：窗口开得多了，几个空窗口加起来也有二三十个节点。
+func looksHidden(nodesPerWindow: [Int], limit: Int = 15) -> Bool {
+    return !nodesPerWindow.contains { $0 >= limit }
+}
+
 func interfaceHidden(_ appEl: AXUIElement, limit: Int = 15) -> Bool {
-    var n = 0
-    func walk(_ el: AXUIElement, _ depth: Int) {
-        if n >= limit || depth > 12 { return }
-        n += 1
-        for k in axChildren(el) { walk(k, depth + 1) }
+    var counts: [Int] = []
+    for w in axWindows(appEl) {
+        var n = 0
+        func walk(_ el: AXUIElement, _ depth: Int) {
+            if n >= limit || depth > 12 { return }
+            n += 1
+            for k in axChildren(el) { walk(k, depth + 1) }
+        }
+        walk(w, 0)
+        counts.append(n)
     }
-    for w in axWindows(appEl) { walk(w, 0) }
-    return n < limit
+    return looksHidden(nodesPerWindow: counts, limit: limit)
 }
 
 func printHiddenHelp() {
@@ -1983,7 +1993,7 @@ func runProbe(_ args: Args) -> Int32 {
 
     print("\n== 角色统计（遍历了 \(nodes) 个节点，列表内部只抽样）")
     print("  " + roleCount.sorted { $0.value > $1.value }.map { "\($0.key)×\($0.value)" }.joined(separator: "  "))
-    if nodes < 30 {
+    if interfaceHidden(appEl) {
         printHiddenHelp()
     }
 
@@ -2206,8 +2216,13 @@ func runExport(_ args: Args) -> Int32 {
         picked = findList(appEl, id: source.listID)
     }
     guard let info = picked else {
+        let lists = surveyLists(appEl)
+        if lists.isEmpty && args.opts["list-index"] == nil && args.opts["list-id"] == nil {
+            print("微信窗口里读不到任何列表，改用截图识别模式。")
+            return runExportOCR(args, app: app, appEl: appEl, hidden: true)
+        }
         print("✗ 没找到消息列表。请先在微信主窗口打开要导出的会话。当前窗口里的列表：")
-        for (i, l) in surveyLists(appEl).enumerated() { print("  " + describeList(i, l)) }
+        for (i, l) in lists.enumerated() { print("  " + describeList(i, l)) }
         return 1
     }
     let list = info.el
@@ -3081,6 +3096,9 @@ func runSelftest() -> Int32 {
     check(sampleIndexes(10, head: 2, tail: 3) == [0, 1, 7, 8, 9] && sampleIndexes(3, head: 2, tail: 3) == [0, 1, 2]
           && sampleIndexes(0, head: 2, tail: 2).isEmpty, "抽样下标")
     check(sanitizeFileName("a/b:c\n") == "a_b_c_" && sanitizeFileName("  ") == "chat", "文件名清理")
+
+    check(looksHidden(nodesPerWindow: [3, 6, 6, 6]) && looksHidden(nodesPerWindow: []) && looksHidden(nodesPerWindow: [14])
+          && !looksHidden(nodesPerWindow: [3, 68]) && !looksHidden(nodesPerWindow: [15]), "界面读不到的判断：按窗口分别看，不看合计")
 
     // ── 截图识别模式 ──
     func lcg(_ seed: inout UInt64) -> UInt64 {

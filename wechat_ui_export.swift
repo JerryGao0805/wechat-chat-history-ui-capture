@@ -2835,6 +2835,7 @@ struct AlignResult {
     var cut = 0               // 新采集（旧→新）的前 cut 条在上次备份里已经有了；之后的是新增
     var matched = 0           // 吻合的条数
     var compared = 0          // 参与比对的上次备份末尾的条数
+    var overlapOld = 0        // 其中这次采集重新采到的那一段有多少条（从第一处吻合到末尾）
     var unmatchedOverlap = 0  // 重叠部分里没对上的新采集条数
     var unmatchedOldTail = 0  // 上次备份最后有几条没对上（可能之后被撤回，也可能是识别差异）
     var reason = ""           // 没接上的原因
@@ -2908,6 +2909,7 @@ func alignWithPrevious(old: [Message], new: [Message]) -> AlignResult {
         }
     }
     res.cut = cut
+    res.overlapOld = n - firstOld
     res.unmatchedOverlap = (cut - firstNew) - total
     res.unmatchedOldTail = n - 1 - lastOld
     if total < min(3, n) {
@@ -3024,7 +3026,7 @@ func decideUpdate(base b: UpdateBase, head: [Message], reachedBase: Bool, stopRe
     if ar.connected {
         var d = UpdateDecision(align: ar, paths: updatePaths(base: outBase, date: now))
         d.metaExtra = [("update_of", jsonString(b.fileName)), ("first_index", String(b.lastIndex + 1))]
-        d.notes.append("增量：接在 \(b.fileName) 之后；和它的末尾比对 \(ar.compared) 条，吻合 \(ar.matched) 条；序号从 \(b.lastIndex + 1) 开始")
+        d.notes.append("增量：接在 \(b.fileName) 之后；这次重新采到了它末尾的 \(ar.overlapOld) 条，其中 \(ar.matched) 条对上了；序号从 \(b.lastIndex + 1) 开始")
         if ar.unmatchedOverlap > 0 {
             d.notes.append("重叠部分有 \(ar.unmatchedOverlap) 条和上次备份没对上（多半是文字识别的差异），没有写进增量")
         }
@@ -5447,7 +5449,7 @@ func runSelftest() -> Int32 {
 
     // 1. 对齐
     let al1 = alignWithPrevious(old: oldTalk, new: Array(talk[15..<60]))
-    check(al1.connected && al1.cut == 25 && al1.matched == 25 && al1.unmatchedOldTail == 0 && al1.unmatchedOverlap == 0,
+    check(al1.connected && al1.cut == 25 && al1.matched == 25 && al1.overlapOld == 25 && al1.unmatchedOldTail == 0 && al1.unmatchedOverlap == 0,
           "增量对齐：两次采集完全相同时，接点正好在上次备份的最后一条之后")
     var noisy = Array(talk[15..<60])
     noisy[3].content = noisy[3].content.replacingOccurrences(of: "内容", with: "内客")           // 错一个字
@@ -5466,7 +5468,7 @@ func runSelftest() -> Int32 {
     let al5 = alignWithPrevious(old: oldTalk, new: Array(talk[10..<29]) + fresh2)
     check(!al5.connected && !al5.reason.isEmpty, "增量对齐：上次备份的最后 10 条以上都找不到时，不算接上")
     let al6 = alignWithPrevious(old: oldTalk, new: Array(talk[10..<30]) + Array(talk[31..<40]) + fresh2)
-    check(al6.connected && al6.cut == 29 && al6.matched == 29 && al6.unmatchedOldTail == 0, "增量对齐：上次备份中间有一条之后被撤回")
+    check(al6.connected && al6.cut == 29 && al6.matched == 29 && al6.overlapOld == 30 && al6.unmatchedOldTail == 0, "增量对齐：上次备份中间有一条之后被撤回")
     var undatedOld = oldTalk
     undatedOld[35].date = nil
     undatedOld[39].date = nil

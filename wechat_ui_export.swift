@@ -10,6 +10,7 @@
 //   swift wechat_ui_export.swift selftest                 逻辑自测（不需要微信）
 //   swift wechat_ui_export.swift probe [--show-text]      探测微信窗口的界面结构（默认把文本脱敏）
 //   swift wechat_ui_export.swift export [选项]            导出当前打开的会话
+//   swift wechat_ui_export.swift recover <进度文件>       把截图识别模式留下的进度文件转成 CSV / JSON（见下）
 //
 // export 默认从该会话的「聊天记录」窗口采集：每行自带「年月日 时:分」，所以每条消息都有精确时间。
 // 窗口没打开时脚本会自己点主窗口右上角的「聊天记录」按钮。
@@ -20,7 +21,7 @@
 // 没有屏幕录制权限时照常导出，只是 sender 全部为 unknown。
 //
 // export 选项：
-//   --name 名称          输出文件名用的会话名（默认取自窗口标题）
+//   --name 名称          会话名（默认取自窗口标题）：用在输出文件名里；单聊时还靠它认出对方，改成别的名字时要同时给 --me-name
 //   --out 目录           输出目录（默认 ./output）
 //   --max-messages N     最多导出最近 N 条
 //   --since yyyy-MM-dd   只导出该日期之后的消息
@@ -50,8 +51,19 @@
 //   - 必须有「屏幕与系统音频录制」权限；窗口要完整露在屏幕上、不被别的窗口挡住，最好放在高分屏（内建显示屏）上；
 //     导出期间鼠标会被脚本移动，请不要操作电脑。速度大约每秒 5 条，记录很多时要跑很久：
 //     可以用 --since / --max-messages 分段，或者按 Ctrl+C 提前结束（已采集的部分照常写出）
-//   - 可用的选项：--name --out --max-messages --since --me-name --from-current --delay --idle-limit，
-//     --max-step N（每步最多滚动多少点，默认大半屏），--debug-layout（结束时列出非文字、低置信度的消息，正文脱敏）
+//   - 边采边写：一条消息确定下来（它后面的内容已经滚出半屏以上）就追加到 <输出目录>/<会话名>.progress.jsonl，
+//     并从内存里丢掉，脚本自己留在内存里的只有最近一屏左右的内容。结束时（采到头、到了 --max-messages / --since、
+//     按 Ctrl+C）从这个文件生成 CSV / JSON，再把它删掉（加 --keep-progress 则保留）。
+//     进程被强杀或断电时进度文件会留下来，用 recover 把它转成 CSV / JSON：
+//       swift wechat_ui_export.swift recover "output/<会话名>.progress.jsonl"
+//           [--out 目录] [--name 名称] [--me-name 昵称] [--since yyyy-MM-dd] [--max-messages N]
+//     recover 不修改也不删除进度文件，结果里 complete 为 false（采集没有正常结束时）。目标文件已存在时文件名加 _recovered。
+//     下次导出同一个会话时如果上次的进度文件还在，会被改名成 <会话名>.<时间>.progress.jsonl 保留，不覆盖。
+//     进度文件里是聊天原文（文字识别的原始结果），格式见「进度文件」一节的注释。
+//   - 可用的选项：--name --out --max-messages --since --me-name --from-current --delay --idle-limit --keep-progress，
+//     --max-step N（每步最多滚动多少点，默认大半屏），--debug-layout（结束时列出非文字、低置信度的消息，正文脱敏），
+//     --verify-stream（调试用：另外留一份全量数据，结束时用一次性处理的做法再算一遍，和边采边写写出的文件逐字节比较，
+//     不一致时退出码为 5；内存占用会随条数增长，只用于小范围核对）
 //   - 版式（列表起点、头像和日期的位置、卡片宽度）按微信 4.2.1 实测写死，见 kOcr* 常量
 // 也可以用 --source ocr 在能读界面的账号上强制使用这个模式（用来对比两种方式的结果）。
 // 直接用 swift 运行是不带优化的，截图识别模式下会慢一些；记录多时建议先编译：
@@ -70,8 +82,17 @@ struct RegexMatch {
     let range: NSRange
 }
 
+var gRegexCache: [String: NSRegularExpression] = [:]
+
 func regexFirst(_ pattern: String, _ s: String) -> RegexMatch? {
-    guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+    let re: NSRegularExpression
+    if let cached = gRegexCache[pattern] {
+        re = cached
+    } else {
+        guard let made = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        gRegexCache[pattern] = made
+        re = made
+    }
     let ns = s as NSString
     guard let m = re.firstMatch(in: s, options: [], range: NSRange(location: 0, length: ns.length)) else { return nil }
     var groups: [String] = []
@@ -480,37 +501,214 @@ func buildMessages(rows: [Row], source: SourceProfile, now: Date, calendar cal: 
     return out
 }
 
-func renderCSV(_ msgs: [Message]) -> String {
-    let withConf = msgs.contains { $0.conf != nil }
-    var lines = ["index,time,time_source,sender,sender_name,type,content" + (withConf ? ",ocr_conf" : "")]
-    for m in msgs {
-        var cols = [String(m.index), m.time, m.timeSource, m.sender, m.senderName, m.type, m.content]
-        if withConf { cols.append(m.conf.map { String(format: "%.1f", $0) } ?? "") }
-        lines.append(cols.map(csvField).joined(separator: ","))
-    }
-    return "\u{FEFF}" + lines.joined(separator: "\r\n") + "\r\n"
+func csvHeader(withConf: Bool) -> String {
+    return "index,time,time_source,sender,sender_name,type,content" + (withConf ? ",ocr_conf" : "")
 }
 
-func renderJSON(_ msgs: [Message], meta: [(String, String)]) -> String {
+func csvLine(_ m: Message, withConf: Bool) -> String {
+    var cols = [String(m.index), m.time, m.timeSource, m.sender, m.senderName, m.type, m.content]
+    if withConf { cols.append(m.conf.map { String(format: "%.1f", $0) } ?? "") }
+    return cols.map(csvField).joined(separator: ",")
+}
+
+func renderCSV(_ msgs: [Message]) -> String {
+    let withConf = msgs.contains { $0.conf != nil }
+    var out = "\u{FEFF}" + csvHeader(withConf: withConf) + "\r\n"
+    for m in msgs { out += csvLine(m, withConf: withConf) + "\r\n" }
+    return out
+}
+
+func jsonHead(meta: [(String, String)]) -> String {
     var s = "{\n"
     for (k, v) in meta { s += "  \(jsonString(k)): \(v),\n" }
     s += "  \"messages\": [\n"
-    let items = msgs.map { m -> String in
-        var fields: [(String, String)] = [
-            ("index", String(m.index)),
-            ("time", jsonString(m.time)),
-            ("time_source", jsonString(m.timeSource)),
-            ("sender", jsonString(m.sender)),
-            ("sender_name", jsonString(m.senderName)),
-            ("type", jsonString(m.type)),
-            ("content", jsonString(m.content)),
-        ]
-        if let c = m.conf { fields.append(("ocr_conf", String(format: "%.1f", c))) }
-        return "    {" + fields.map { "\(jsonString($0.0)): \($0.1)" }.joined(separator: ", ") + "}"
-    }
-    s += items.joined(separator: ",\n")
-    s += "\n  ]\n}\n"
     return s
+}
+
+func jsonItem(_ m: Message) -> String {
+    var fields: [(String, String)] = [
+        ("index", String(m.index)),
+        ("time", jsonString(m.time)),
+        ("time_source", jsonString(m.timeSource)),
+        ("sender", jsonString(m.sender)),
+        ("sender_name", jsonString(m.senderName)),
+        ("type", jsonString(m.type)),
+        ("content", jsonString(m.content)),
+    ]
+    if let c = m.conf { fields.append(("ocr_conf", String(format: "%.1f", c))) }
+    return "    {" + fields.map { "\(jsonString($0.0)): \($0.1)" }.joined(separator: ", ") + "}"
+}
+
+let kJSONTail = "\n  ]\n}\n"
+
+func renderJSON(_ msgs: [Message], meta: [(String, String)]) -> String {
+    return jsonHead(meta: meta) + msgs.map(jsonItem).joined(separator: ",\n") + kJSONTail
+}
+
+// MARK: - 逐条写出（不要求全部消息同时在内存里）
+
+struct ExportError: LocalizedError {
+    let message: String
+    var errorDescription: String? { return message }
+}
+
+/// --since / --max-messages 的筛选，语义只写在这一处。
+/// 消息按旧→新走两遍：第一遍 count 数出总数，seal 之后第二遍 admit 给出要写出的那些并编好号。
+/// 缺口标记没有时间，--since 筛不掉它；--max-messages 取最新的 N 条，缺口标记也占名额。
+final class ExportFilter {
+    let since: Date?
+    let maxMessages: Int?
+    private(set) var passed = 0          // 通过 --since 的条数
+    private(set) var kept = 0            // 最终写出的条数
+    private(set) var withConf = false    // 写出的消息里有没有带识别置信度的（决定 CSV 有没有 ocr_conf 列）
+    private var lastConf = -1
+    private var skip = 0
+    private var seen = 0
+
+    init(since: Date?, maxMessages: Int?) {
+        self.since = since
+        self.maxMessages = maxMessages
+    }
+
+    private func passes(_ date: Date?) -> Bool {
+        guard let s = since, let d = date else { return true }
+        return d >= s
+    }
+
+    func count(date: Date?, hasConf: Bool) {
+        guard passes(date) else { return }
+        if hasConf { lastConf = passed }
+        passed += 1
+    }
+
+    func seal() {
+        skip = 0
+        if let m = maxMessages, passed > max(0, m) { skip = passed - max(0, m) }
+        kept = passed - skip
+        withConf = lastConf >= skip
+        seen = 0
+    }
+
+    func admit(_ m: Message) -> Message? {
+        guard passes(m.date) else { return nil }
+        seen += 1
+        guard seen > skip else { return nil }
+        var out = m
+        out.index = seen - skip
+        return out
+    }
+}
+
+/// 带缓冲的文件写入：先写到 .tmp，commit 时才改名成正式文件，中途失败不会留下半截的正式文件。
+final class BufferedFileWriter {
+    let path: String
+    private let tmpPath: String
+    private var handle: FileHandle?
+    private var buffer = Data()
+
+    init(path: String) throws {
+        self.path = path
+        tmpPath = path + ".tmp"
+        guard FileManager.default.createFile(atPath: tmpPath, contents: nil),
+              let h = FileHandle(forWritingAtPath: tmpPath) else {
+            throw ExportError(message: "无法创建 \(path)")
+        }
+        handle = h
+    }
+
+    func write(_ s: String) throws {
+        buffer.append(Data(s.utf8))
+        if buffer.count >= 1 << 16 { try flush() }
+    }
+
+    private func flush() throws {
+        guard !buffer.isEmpty, let h = handle else { return }
+        try h.write(contentsOf: buffer)
+        buffer.removeAll(keepingCapacity: true)
+    }
+
+    func commit() throws {
+        try flush()
+        try handle?.synchronize()
+        try handle?.close()
+        handle = nil
+        if rename(tmpPath, path) != 0 { throw ExportError(message: "无法写入 \(path)") }
+    }
+
+    func abort() {
+        try? handle?.close()
+        handle = nil
+        try? FileManager.default.removeItem(atPath: tmpPath)
+    }
+}
+
+/// 逐条写出 CSV 和 JSON，同时累计汇总用的数字。消息按旧→新给入，已经编好号。
+final class ExportSink {
+    private let csv: BufferedFileWriter
+    private let json: BufferedFileWriter
+    private let withConf: Bool
+    private var prevDate: Date?
+    private(set) var count = 0
+    private(set) var dated = 0
+    private(set) var inversions = 0
+    private(set) var firstTime = ""
+    private(set) var lastTime = ""
+    private(set) var byType: [String: Int] = [:]
+    private(set) var bySender: [String: Int] = [:]
+    private(set) var byName: [String: (sender: String, count: Int)] = [:]
+    private(set) var unknown = 0
+
+    init(csvPath: String, jsonPath: String, meta: [(String, String)], withConf: Bool) throws {
+        let c = try BufferedFileWriter(path: csvPath)
+        let j: BufferedFileWriter
+        do {
+            j = try BufferedFileWriter(path: jsonPath)
+        } catch {
+            c.abort()
+            throw error
+        }
+        csv = c
+        json = j
+        self.withConf = withConf
+        try csv.write("\u{FEFF}" + csvHeader(withConf: withConf) + "\r\n")
+        try json.write(jsonHead(meta: meta))
+    }
+
+    func write(_ m: Message) throws {
+        try csv.write(csvLine(m, withConf: withConf) + "\r\n")
+        try json.write((count == 0 ? "" : ",\n") + jsonItem(m))
+        count += 1
+        if let d = m.date {
+            dated += 1
+            if let p = prevDate, d < p { inversions += 1 }
+            prevDate = d
+        }
+        if !m.time.isEmpty {
+            if firstTime.isEmpty { firstTime = m.time }
+            lastTime = m.time
+        }
+        byType[m.type, default: 0] += 1
+        bySender[m.sender, default: 0] += 1
+        if !m.senderName.isEmpty {
+            if let e = byName[m.senderName] {
+                byName[m.senderName] = (e.sender, e.count + 1)
+            } else {
+                byName[m.senderName] = (m.sender, 1)
+            }
+        }
+        if m.sender == "unknown" { unknown += 1 }
+    }
+
+    func commit() throws {
+        try json.write(kJSONTail)
+        try csv.commit()
+        try json.commit()
+    }
+
+    func abort() {
+        csv.abort()
+        json.abort()
+    }
 }
 
 // MARK: - 辅助功能接口封装
@@ -1208,7 +1406,7 @@ func runs(_ flags: [Bool], from: Int, to: Int, maxGap: Int) -> [Range<Int>] {
 }
 
 /// 一块非背景的内容（缩略图、卡片、表情，或者没被文字识别认出来的字），坐标为点。
-struct InkBlob {
+struct InkBlob: Equatable {
     var rect: CGRect
     var fill: Double            // 外接矩形里有内容的格子占比
     var colorful: Double        // 有内容的格子里，明显带颜色（不是灰阶）的占比
@@ -1316,7 +1514,7 @@ func recognizeEnlarged(_ image: CGImage, scale: CGFloat, bg: (Int, Int, Int), fa
 }
 
 /// 长图坐标里的一行文字（y 为点，从采集起点算起）。
-struct DocLine {
+struct DocLine: Equatable {
     var text: String
     var x0: CGFloat
     var x1: CGFloat
@@ -1328,7 +1526,7 @@ struct DocLine {
 }
 
 /// 长图坐标里的一个头像（每条消息一个）。
-struct DocAvatar {
+struct DocAvatar: Equatable {
     var y0: CGFloat
     var y1: CGFloat
     var sig: [Int]      // 头像缩成 6×6 后的颜色，用来在昵称识别不出时区分不同的人
@@ -1340,23 +1538,96 @@ final class OcrCollector {
     let width: CGFloat           // 窗口宽度（点）
     var docTopPx = 0             // 当前帧的列表顶部在长图里的像素行
     var committedPx = 0          // 长图里已经取走内容的下边界（像素行）
+    // 下面四个数组只留还没写出的部分：已经确定的消息由 takeSettled 取走后，对应的内容就从这里删掉
     var lines: [DocLine] = []
     var avatars: [DocAvatar] = []
     var blobs: [InkBlob] = []    // 图形，以及没被文字识别解释掉的零散内容
     var gapsAt: [CGFloat] = []   // 没能接上的位置（长图坐标，点）
+    var avatarTotal = 0          // 累计检测到的头像数（约等于消息数）
+    var gapTotal = 0             // 累计缺口数
+    var frameHeightPt: CGFloat = 0                    // 列表区域的高度（点），takeSettled 按它留余量
+    private(set) var flushedTop = -CGFloat.infinity   // 已取走的消息的下边界，即下一条还没取走的消息的开头
     var lastCutLocal = 0         // 最近一帧里取到的下边界（帧内像素行）
     var ocrMillis = 0
     var rescued = 0              // 整幅识别漏掉、放大后补识别出来的文字块数
     var recognize = true         // 自测时关掉文字识别
+    var recognizer: ((CGImage, CGFloat) -> [OCRLine])?   // 自测时用它代替系统文字识别
+    var onNewLine: ((DocLine) -> Void)?               // 每新增一行文字调用一次
+    // --verify-stream：另外留一份全量数据，结束时用一次性处理的做法再算一遍，和边采边写的结果对比
+    var keepAll = false
+    var allLines: [DocLine] = []
+    var allAvatars: [DocAvatar] = []
+    var allBlobs: [InkBlob] = []
+    var allGaps: [CGFloat] = []
 
     init(scale: CGFloat, width: CGFloat) {
         self.scale = scale
         self.width = width
     }
 
+    private func addLine(_ l: DocLine) {
+        lines.append(l)
+        if keepAll { allLines.append(l) }
+        onNewLine?(l)
+    }
+
+    private func addAvatar(_ a: DocAvatar) {
+        avatars.append(a)
+        avatarTotal += 1
+        if keepAll { allAvatars.append(a) }
+    }
+
+    private func addBlob(_ b: InkBlob) {
+        blobs.append(b)
+        if keepAll { allBlobs.append(b) }
+    }
+
+    private func addGap(_ y: CGFloat) {
+        gapsAt.append(y)
+        gapTotal += 1
+        if keepAll { allGaps.append(y) }
+    }
+
+    /// 取出已经确定的消息（新→旧），并把它们占用的文字行、头像、图块从内存里丢掉。
+    ///
+    /// 平时（all 为 false）：一条消息要等「下一条的开头已经落在采集前沿上方半屏以外」才算确定，最后一条永远留着。
+    /// 之后新来的内容都在采集前沿附近，够不着这些消息，所以分批取走和最后一次性切分的结果完全一样。
+    /// 结束时（all 为 true）：全部取出；dropLast 为 true 时丢掉最后一条（没采到头，它可能还没露全）。
+    func takeSettled(all: Bool, dropLast: Bool = false) -> [OcrRow] {
+        let docEnd = CGFloat(committedPx) / scale
+        var rows = splitRows(lines: lines, avatars: avatars, blobs: blobs, gapsAt: gapsAt, width: width, docEnd: docEnd)
+        // 头像比文字行多留半屏（保守做法：一行日期的中心可能比它的顶部低很多，判断它旁边有没有头像时头像得还在）。
+        // 多留的头像会切出几条已经取走过的消息，去掉
+        rows.removeAll { $0.top < flushedTop }
+        if all {
+            if dropLast, !rows.isEmpty { rows.removeLast() }
+            lines.removeAll()
+            avatars.removeAll()
+            blobs.removeAll()
+            gapsAt.removeAll()
+            flushedTop = .infinity
+            return rows
+        }
+        let margin = frameHeightPt / 2 + 24
+        var k = 0
+        if rows.count > 1 {
+            // 两个开头的位置完全相同时不能从中间切开，否则前一个会被取走两次
+            for i in 1..<rows.count where rows[i].top <= docEnd - margin && rows[i].top > rows[i - 1].top { k = i }
+        }
+        guard k > 0 else { return [] }
+        let boundary = rows[k].top
+        let lastTaken = rows[k - 1].top
+        lines.removeAll { $0.midY < boundary - 4 }
+        blobs.removeAll { $0.rect.midY < boundary - 4 }
+        avatars.removeAll { $0.y0 < boundary - margin }
+        gapsAt.removeAll { $0 <= lastTaken + 1 }
+        flushedTop = boundary
+        return Array(rows[0..<k])
+    }
+
     /// 接不上时从当前画面重新开始：跳过画面顶部不完整的那条消息，从第一个完整的头像开始取。
     func restartAfterGap(_ scan: FrameScan) {
-        gapsAt.append(CGFloat(committedPx) / scale)
+        addGap(CGFloat(committedPx) / scale)
         let first = runs(scan.avatar, from: 0, to: scan.height, maxGap: Int(4 * scale)).first { $0.lowerBound > Int(2 * scale) }
         let from = max(0, (first?.lowerBound ?? 0) - Int(6 * scale))
         docTopPx = committedPx - from
@@ -1365,10 +1636,11 @@ final class OcrCollector {
     /// 取走这一帧里还没取过的那一段。final 为 true 时一直取到帧底（已经滚到头了）。
     func ingest(_ cap: Capture, _ scan: FrameScan, bg: (Int, Int, Int), final: Bool) {
         let h = scan.height
+        frameHeightPt = CGFloat(h) / scale
         var from = committedPx - docTopPx
         if from < 0 {
             // 上一帧取到的位置已经滚出了画面：中间有一段没采到
-            gapsAt.append(CGFloat(committedPx) / scale)
+            addGap(CGFloat(committedPx) / scale)
             committedPx = docTopPx
             from = 0
         }
@@ -1402,11 +1674,15 @@ final class OcrCollector {
         var frameLines: [OCRLine] = []
         if recognize, let crop = cap.image.cropping(to: CGRect(x: 0, y: top, width: cap.bitmap.width, height: h)) {
             let t0 = Date()
-            frameLines = recognizeText(crop, scale: scale)
+            if let r = recognizer {
+                frameLines = r(crop, scale)
+            } else {
+                frameLines = recognizeText(crop, scale: scale)
+            }
             ocrMillis += Int(Date().timeIntervalSince(t0) * 1000)
         }
         for l in frameLines where l.box.midY > fromPt && l.box.midY <= cutPt {
-            lines.append(DocLine(text: l.text, x0: l.box.minX, x1: l.box.maxX, y0: l.box.minY + topPt, y1: l.box.maxY + topPt, conf: l.confidence))
+            addLine(DocLine(text: l.text, x0: l.box.minX, x1: l.box.maxX, y0: l.box.minY + topPt, y1: l.box.maxY + topPt, conf: l.confidence))
         }
 
         // 头像
@@ -1414,8 +1690,8 @@ final class OcrCollector {
         for r in runs(scan.avatar, from: from, to: cut, maxGap: Int(4 * scale)) {
             let hPt = CGFloat(r.count) / scale
             guard hPt >= 22, hPt <= 46 else { continue }
-            avatars.append(DocAvatar(y0: CGFloat(r.lowerBound) / scale + topPt, y1: CGFloat(r.upperBound) / scale + topPt,
-                                     sig: gridSignature(cap.bitmap, x0: ax0, x1: ax1, y0: top + r.lowerBound, y1: top + r.upperBound)))
+            addAvatar(DocAvatar(y0: CGFloat(r.lowerBound) / scale + topPt, y1: CGFloat(r.upperBound) / scale + topPt,
+                                sig: gridSignature(cap.bitmap, x0: ax0, x1: ax1, y0: top + r.lowerBound, y1: top + r.upperBound)))
         }
 
         // 正文区域里的图块
@@ -1430,7 +1706,7 @@ final class OcrCollector {
                 b.animated = moving * 4 >= (yb - ya)
             }
             b.rect.origin.y += topPt
-            blobs.append(b)
+            addBlob(b)
         }
         // 零散的小块：被识别出的文字盖住的不管；剩下的，彩色的当作表情符号，灰阶的放大后再识别一次
         var loose: [InkBlob] = []
@@ -1455,7 +1731,7 @@ final class OcrCollector {
             let colorful = g.map { $0.colorful }.max() ?? 0
             var text = ""
             var conf: Float = 0
-            if recognize && colorful < 0.3 {
+            if recognize && recognizer == nil && colorful < 0.3 {
                 let pad = box.insetBy(dx: -6, dy: -3)
                 let px = CGRect(x: pad.minX * scale, y: CGFloat(top) + pad.minY * scale, width: pad.width * scale, height: pad.height * scale).integral
                 if let crop = cap.image.cropping(to: px) {
@@ -1466,11 +1742,11 @@ final class OcrCollector {
             }
             if !text.isEmpty {
                 rescued += 1
-                lines.append(DocLine(text: text, x0: box.minX, x1: box.maxX, y0: box.minY + topPt, y1: box.maxY + topPt, conf: conf))
+                addLine(DocLine(text: text, x0: box.minX, x1: box.maxX, y0: box.minY + topPt, y1: box.maxY + topPt, conf: conf))
             } else {
                 var b = InkBlob(rect: box, fill: 1, colorful: colorful)
                 b.rect.origin.y += topPt
-                blobs.append(b)
+                addBlob(b)
             }
         }
         committedPx = docTopPx + cut
@@ -1495,7 +1771,7 @@ func parseOcrDate(_ s: String, calendar cal: Calendar) -> Date? {
 }
 
 /// 长图里切出来的一条消息。
-struct OcrRow {
+struct OcrRow: Equatable {
     var top: CGFloat                 // 头像顶部（长图坐标，点）
     var bottom: CGFloat              // 下一条消息的头像顶部
     var avatarSig: [Int] = []
@@ -1705,16 +1981,10 @@ func composeOcrRow(_ r: OcrRow, wrapEdge: CGFloat, calendar cal: Calendar) -> Co
 /// 用头像给识别出的昵称纠错：同一个头像的消息里，取出现最多的昵称；
 /// 个别行昵称没识别出来或者识别错了个别字时，改用这个昵称。昵称完全识别不出的人记为「未识别昵称N」。
 func canonicalNames(_ rows: [ComposedRow]) -> [String] {
-    func distance(_ a: [Int], _ b: [Int]) -> Int {
-        guard a.count == b.count, !a.isEmpty else { return Int.max }
-        var sum = 0
-        for i in a.indices { sum += abs(a[i] - b[i]) }
-        return sum / a.count
-    }
     var centers: [[Int]] = []
     var cluster = [Int](repeating: -1, count: rows.count)
     for (i, r) in rows.enumerated() where !r.avatarSig.isEmpty {
-        if let c = centers.firstIndex(where: { distance($0, r.avatarSig) < 10 }) {
+        if let c = centers.firstIndex(where: { avatarDistance($0, r.avatarSig) < 10 }) {
             cluster[i] = c
         } else {
             centers.append(r.avatarSig)
@@ -1742,32 +2012,496 @@ func canonicalNames(_ rows: [ComposedRow]) -> [String] {
     }
 }
 
+/// 两个头像特征的平均色差。
+func avatarDistance(_ a: [Int], _ b: [Int]) -> Int {
+    guard a.count == b.count, !a.isEmpty else { return Int.max }
+    var sum = 0
+    for i in a.indices { sum += abs(a[i] - b[i]) }
+    return sum / a.count
+}
+
+/// canonicalNames 的逐条版本：消息按旧→新逐条喂入，内存里只留每个头像类别的特征和昵称计数。
+/// 全部喂完后 seal，再用 resolve 得到每条消息纠正后的昵称。结果和 canonicalNames 一致。
+final class NameCanon {
+    private var centers: [[Int]] = []
+    private var counts: [[String: Int]] = []
+    private var majority: [String] = []
+
+    /// 记下一条消息的头像和昵称，返回它的头像类别（没有头像特征时为 -1）。
+    func add(sig: [Int], name: String) -> Int {
+        guard !sig.isEmpty else { return -1 }
+        var c = centers.firstIndex(where: { avatarDistance($0, sig) < 10 }) ?? -1
+        if c < 0 {
+            centers.append(sig)
+            counts.append([:])
+            c = centers.count - 1
+        }
+        if !name.isEmpty { counts[c][name, default: 0] += 1 }
+        return c
+    }
+
+    func seal() {
+        var unnamed = 0
+        majority = counts.map { c in
+            if let best = c.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key }) { return best.key }
+            unnamed += 1
+            return "未识别昵称\(unnamed)"
+        }
+    }
+
+    func resolve(cluster: Int, name: String) -> String {
+        guard cluster >= 0, cluster < majority.count else { return name }
+        let m = majority[cluster]
+        if name.isEmpty || namesMatch(name, m) { return m }
+        // 头像相同基本就是同一个人：两个字以上的昵称只差个别字时，也按多数的写法
+        let a = normalizeName(name), b = normalizeName(m)
+        if a.count >= 2, b.count >= 2, editDistance(a, b) <= max(1, max(a.count, b.count) / 3) { return m }
+        return name
+    }
+}
+
+/// 一条整理好的消息 → 输出用的 Message（index 之后再编）。name 是纠正后的昵称。
+func ocrMessage(_ r: ComposedRow, name: String, senders: [String: (sender: String, name: String)], calendar cal: Calendar) -> Message {
+    var sender = "unknown"
+    var shown = name
+    if let s = senders[name] {
+        sender = s.sender
+        shown = s.name
+    }
+    var type = guessType(r.content)
+    if type == "system" { type = "text" }
+    var m = Message(index: 0, time: r.date.map { isoString($0, cal) } ?? "", timeSource: r.date != nil ? "exact" : "",
+                    sender: sender, senderName: shown, type: type, content: r.content, date: r.date)
+    m.conf = r.conf
+    return m
+}
+
+func gapMarkerMessage() -> Message {
+    return Message(index: 0, time: "", timeSource: "", sender: "system", senderName: "", type: "gap",
+                   content: "[导出缺口：此处可能有未采集到的消息]", date: nil)
+}
+
 /// rows 为旧→新。
 func buildOcrMessages(_ rows: [ComposedRow], calendar cal: Calendar, chatName: String, ownName: String?) -> [Message] {
     let names = canonicalNames(rows)
     let senders = classifySenders(names, chatName: chatName, ownName: ownName)
     var out: [Message] = []
     for (i, r) in rows.enumerated() {
-        var sender = "unknown"
-        var name = names[i]
-        if let s = senders[names[i]] {
-            sender = s.sender
-            name = s.name
-        }
-        var type = guessType(r.content)
-        if type == "system" { type = "text" }
-        var m = Message(index: 0, time: r.date.map { isoString($0, cal) } ?? "", timeSource: r.date != nil ? "exact" : "",
-                        sender: sender, senderName: name, type: type, content: r.content, date: r.date)
-        m.conf = r.conf
-        out.append(m)
+        out.append(ocrMessage(r, name: names[i], senders: senders, calendar: cal))
         // 新→旧方向上「这条上方有缺口」，换成旧→新就是缺口在这条之后
-        if r.gapBefore {
-            out.append(Message(index: 0, time: "", timeSource: "", sender: "system", senderName: "", type: "gap",
-                               content: "[导出缺口：此处可能有未采集到的消息]", date: nil))
-        }
+        if r.gapBefore { out.append(gapMarkerMessage()) }
     }
     for i in out.indices { out[i].index = i + 1 }
     return out
+}
+
+/// 一次性处理的做法（边采边写之前的实现）：全部数据都在内存里，切分、整理、筛选一次完成。
+/// 现在只用来对照：--verify-stream 和自测用它证明边采边写的结果没有变。
+func legacyOcrMessages(lines: [DocLine], avatars: [DocAvatar], blobs: [InkBlob], gapsAt: [CGFloat], width: CGFloat, docEnd: CGFloat,
+                       dropLast: Bool, calendar cal: Calendar, chatName: String, ownName: String?,
+                       since: Date?, maxMessages: Int?) -> [Message] {
+    var rows = splitRows(lines: lines, avatars: avatars, blobs: blobs, gapsAt: gapsAt, width: width, docEnd: docEnd)
+    if dropLast, !rows.isEmpty { rows.removeLast() }   // 最下面那条可能还没露全
+    var wrapEdge = width - kOcrWrapMargin
+    for r in rows {
+        for l in r.lines where l.x0 < kOcrContentLeft + 14 && l.x1 > wrapEdge && l.x1 < width - 60 { wrapEdge = l.x1 }
+    }
+    let composed = Array(rows.map { composeOcrRow($0, wrapEdge: wrapEdge, calendar: cal) }.reversed())
+    var msgs = buildOcrMessages(composed, calendar: cal, chatName: chatName, ownName: ownName)
+    if let s = since {
+        msgs = msgs.filter { $0.date == nil || $0.date! >= s }
+    }
+    if let m = maxMessages, msgs.count > max(0, m) {
+        msgs = Array(msgs.suffix(max(0, m)))
+    }
+    for i in msgs.indices { msgs[i].index = i + 1 }
+    return msgs
+}
+
+// MARK: - 进度文件（截图识别模式边采边写）
+//
+// 采集时，消息一旦确定就追加到 <会话名>.progress.jsonl 并从内存里丢掉；结束时从这个文件生成 CSV / JSON。
+// 文件里存的是「切好的原始消息」（文字行的文本和位置、图块、头像特征），不是整理好的正文：
+// 折行边界、每个头像对应的昵称、谁是自己，都要看过全部消息才能定，所以整理放在收尾时做。
+// 这样做还有一个好处：以后整理规则改了，或者 --me-name 给错了，可以从进度文件重新生成，不用重新采集。
+//
+// 每行一个 JSON 对象，按采集顺序（新→旧）追加，用 "t" 区分类型：
+//   header  开头一条：会话名、时区、窗口尺寸、筛选参数等
+//   row     一条消息的原始数据
+//   ckpt    每批末尾一条：累计条数、长图坐标等（留给以后做断点续跑）
+//   end     正常结束时写一条（是否采到头、是否按 --max-messages / --since 停下、结束原因）；没有它说明进程是中途被杀掉的
+// 小数都写成字符串，读回来和原值逐位相同。读的时候忽略不认识的类型和键。
+
+let kJournalFormat = "wechat-ui-export.ocr-progress"
+let kJournalVersion = 1
+let kOcrSourceLabel = "WeChat for Mac chat-history window (screenshots + OCR)"
+
+func journalNum(_ v: CGFloat) -> String { return "\"" + Double(v).description + "\"" }
+func journalNum(_ v: Double) -> String { return "\"" + v.description + "\"" }
+func journalNum(_ v: Float) -> String { return "\"" + v.description + "\"" }
+
+func journalLine(_ l: DocLine) -> String {
+    return "[" + jsonString(l.text) + "," + journalNum(l.x0) + "," + journalNum(l.x1) + "," + journalNum(l.y0) + ","
+        + journalNum(l.y1) + "," + journalNum(l.conf) + "]"
+}
+
+func journalBlob(_ b: InkBlob) -> String {
+    return "[" + journalNum(b.rect.origin.x) + "," + journalNum(b.rect.origin.y) + "," + journalNum(b.rect.size.width) + ","
+        + journalNum(b.rect.size.height) + "," + journalNum(b.fill) + "," + journalNum(b.colorful) + "," + (b.animated ? "true" : "false") + "]"
+}
+
+private let kHexDigits = Array("0123456789abcdef".utf8)
+
+/// 头像特征（每个值 0～255）写成十六进制串。
+func journalSig(_ sig: [Int]) -> String {
+    var bytes = [UInt8]()
+    bytes.reserveCapacity(sig.count * 2)
+    for v in sig {
+        let b = min(255, max(0, v))
+        bytes.append(kHexDigits[b >> 4])
+        bytes.append(kHexDigits[b & 15])
+    }
+    return String(decoding: bytes, as: UTF8.self)
+}
+
+func parseJournalSig(_ s: String) -> [Int]? {
+    let u = Array(s.utf8)
+    guard u.count % 2 == 0 else { return nil }
+    func val(_ c: UInt8) -> Int? {
+        switch c {
+        case 48...57: return Int(c) - 48
+        case 97...102: return Int(c) - 87
+        default: return nil
+        }
+    }
+    var out = [Int]()
+    out.reserveCapacity(u.count / 2)
+    var i = 0
+    while i < u.count {
+        guard let a = val(u[i]), let b = val(u[i + 1]) else { return nil }
+        out.append(a << 4 | b)
+        i += 2
+    }
+    return out
+}
+
+func journalRow(_ r: OcrRow, n: Int) -> String {
+    var s = "{\"t\":\"row\",\"n\":\(n),\"top\":" + journalNum(r.top) + ",\"bot\":" + journalNum(r.bottom)
+    s += ",\"gap\":" + (r.gapBefore ? "true" : "false")
+    s += ",\"sig\":\"" + journalSig(r.avatarSig) + "\""
+    s += ",\"nm\":[" + r.nameLines.map(journalLine).joined(separator: ",") + "]"
+    s += ",\"dt\":" + (r.dateLine.map(journalLine) ?? "null")
+    s += ",\"ls\":[" + r.lines.map(journalLine).joined(separator: ",") + "]"
+    s += ",\"bs\":[" + r.blobs.map(journalBlob).joined(separator: ",") + "]}"
+    return s
+}
+
+func parseJournalNum(_ a: Any?) -> Double? { return (a as? String).flatMap { Double($0) } }
+
+func parseJournalLine(_ a: Any?) -> DocLine? {
+    guard let v = a as? [Any], v.count == 6, let text = v[0] as? String,
+          let x0 = parseJournalNum(v[1]), let x1 = parseJournalNum(v[2]), let y0 = parseJournalNum(v[3]), let y1 = parseJournalNum(v[4]),
+          let conf = (v[5] as? String).flatMap({ Float($0) }) else { return nil }
+    return DocLine(text: text, x0: CGFloat(x0), x1: CGFloat(x1), y0: CGFloat(y0), y1: CGFloat(y1), conf: conf)
+}
+
+func parseJournalBlob(_ a: Any?) -> InkBlob? {
+    guard let v = a as? [Any], v.count == 7,
+          let x = parseJournalNum(v[0]), let y = parseJournalNum(v[1]), let w = parseJournalNum(v[2]), let h = parseJournalNum(v[3]),
+          let fill = parseJournalNum(v[4]), let colorful = parseJournalNum(v[5]), let animated = v[6] as? Bool else { return nil }
+    var b = InkBlob(rect: CGRect(x: x, y: y, width: w, height: h), fill: fill, colorful: colorful)
+    b.animated = animated
+    return b
+}
+
+func parseJournalRow(_ obj: [String: Any]) -> OcrRow? {
+    guard let top = parseJournalNum(obj["top"]), let bot = parseJournalNum(obj["bot"]), let gap = obj["gap"] as? Bool,
+          let sig = (obj["sig"] as? String).flatMap(parseJournalSig),
+          let nm = obj["nm"] as? [Any], let ls = obj["ls"] as? [Any], let bs = obj["bs"] as? [Any] else { return nil }
+    var row = OcrRow(top: CGFloat(top), bottom: CGFloat(bot), avatarSig: sig)
+    row.gapBefore = gap
+    for a in nm {
+        guard let l = parseJournalLine(a) else { return nil }
+        row.nameLines.append(l)
+    }
+    if let d = obj["dt"], !(d is NSNull) {
+        guard let l = parseJournalLine(d) else { return nil }
+        row.dateLine = l
+    }
+    for a in ls {
+        guard let l = parseJournalLine(a) else { return nil }
+        row.lines.append(l)
+    }
+    for a in bs {
+        guard let b = parseJournalBlob(a) else { return nil }
+        row.blobs.append(b)
+    }
+    return row
+}
+
+func journalHeader(chatName: String, ownName: String?, timeZone: TimeZone, started: Date, width: CGFloat, scale: CGFloat,
+                   listHeight: CGFloat, since: Date?, maxMessages: Int?) -> String {
+    var s = "{\"t\":\"header\",\"format\":" + jsonString(kJournalFormat) + ",\"v\":\(kJournalVersion)"
+    s += ",\"chat\":" + jsonString(chatName)
+    s += ",\"me_name\":" + (ownName.map(jsonString) ?? "null")
+    s += ",\"tz\":" + jsonString(timeZone.identifier)
+    s += ",\"started\":" + journalNum(started.timeIntervalSince1970)
+    s += ",\"source\":" + jsonString(kOcrSourceLabel)
+    s += ",\"width\":" + journalNum(width) + ",\"scale\":" + journalNum(scale) + ",\"list_height\":" + journalNum(listHeight)
+    s += ",\"since\":" + (since.map { journalNum($0.timeIntervalSince1970) } ?? "null")
+    s += ",\"max_messages\":" + (maxMessages.map { String($0) } ?? "null") + "}"
+    return s
+}
+
+/// 进度文件的写入端：只追加。
+final class JournalWriter {
+    let path: String
+    private var fd: Int32
+    private var goodLength: off_t = 0
+    private var lastSync = Date()
+
+    init?(path: String) {
+        self.path = path
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        if fd < 0 { return nil }
+    }
+
+    /// 追加一批记录（一次写入）。写不进去时把文件截回这一批之前的长度，免得中间留下半行，返回 false。
+    func append(_ text: String) -> Bool {
+        guard fd >= 0 else { return false }
+        let bytes = Array(text.utf8)
+        var off = 0
+        while off < bytes.count {
+            let n = bytes.withUnsafeBytes { write(fd, $0.baseAddress! + off, bytes.count - off) }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
+            off += n
+        }
+        if off < bytes.count {
+            _ = ftruncate(fd, goodLength)
+            _ = lseek(fd, goodLength, SEEK_SET)
+            return false
+        }
+        goodLength += off_t(bytes.count)
+        if Date().timeIntervalSince(lastSync) >= 5 { sync() }
+        return true
+    }
+
+    /// 让已经写入的内容真正落到磁盘上（进程被杀不需要这一步，断电才需要）。
+    func sync() {
+        guard fd >= 0 else { return }
+        if fcntl(fd, F_FULLFSYNC) != 0 { _ = fsync(fd) }
+        lastSync = Date()
+    }
+
+    func close() {
+        guard fd >= 0 else { return }
+        sync()
+        _ = Darwin.close(fd)
+        fd = -1
+    }
+}
+
+/// 把收集器里已经确定的消息写进进度文件。采集循环和自测都用它。
+final class JournalFlusher {
+    let col: OcrCollector
+    let writer: JournalWriter
+    private(set) var rowsWritten = 0
+    private var pending = ""        // 上一次没能写进去的内容，下一次一起写
+    private var failures = 0
+
+    init(col: OcrCollector, writer: JournalWriter) {
+        self.col = col
+        self.writer = writer
+    }
+
+    func writeHeader(_ header: String) -> Bool {
+        return writer.append(header + "\n")
+    }
+
+    /// 取出已经确定的消息并追加到进度文件。返回 false 表示连续几次都写不进去，应当停止采集。
+    func flush(all: Bool, dropLast: Bool = false, steps: Int, oldest: Date?, lowMatches: Int) -> Bool {
+        let rows = col.takeSettled(all: all, dropLast: dropLast)
+        if rows.isEmpty && pending.isEmpty { return true }
+        var text = ""
+        for r in rows {
+            rowsWritten += 1
+            text += journalRow(r, n: rowsWritten) + "\n"
+        }
+        var c = "{\"t\":\"ckpt\",\"rows\":\(rowsWritten),\"committed_px\":\(col.committedPx),\"doc_top_px\":\(col.docTopPx)"
+        c += ",\"flushed_top\":" + journalNum(col.flushedTop) + ",\"avatars\":\(col.avatarTotal),\"gaps\":\(col.gapTotal),\"steps\":\(steps)"
+        c += ",\"oldest\":" + (oldest.map { journalNum($0.timeIntervalSince1970) } ?? "null")
+        c += ",\"low_matches\":\(lowMatches),\"rescued\":\(col.rescued)}"
+        text += c + "\n"
+        if writer.append(pending + text) {
+            pending = ""
+            failures = 0
+            return true
+        }
+        pending += text
+        failures += 1
+        return failures < 3
+    }
+
+    func writeEnd(complete: Bool, limit: Bool = false, stopReason: String, steps: Int, lowMatches: Int) {
+        var e = "{\"t\":\"end\",\"complete\":" + (complete ? "true" : "false") + ",\"limit\":" + (limit ? "true" : "false")
+        e += ",\"stop_reason\":" + jsonString(stopReason)
+        e += ",\"rows\":\(rowsWritten),\"gaps\":\(col.gapTotal),\"steps\":\(steps),\"low_matches\":\(lowMatches),\"rescued\":\(col.rescued)}"
+        _ = writer.append(pending + e + "\n")
+        pending = ""
+        writer.sync()
+    }
+}
+
+/// 进度文件的读取端。文件用内存映射打开，只把每条消息在文件里的位置记在内存里。
+struct JournalFile {
+    let data: Data
+    var header: [String: Any] = [:]
+    var end: [String: Any]?
+    var lastCkpt: [String: Any]?
+    var rowStarts: [Int] = []       // 文件里的顺序，即新→旧
+    var rowEnds: [Int] = []
+    var badLines = 0                // 损坏的行（不含末尾写了一半的那一行）
+
+    init?(path: String) {
+        guard let d = try? Data(contentsOf: URL(fileURLWithPath: path), options: .alwaysMapped) else { return nil }
+        data = d
+        let rowPrefix = Array("{\"t\":\"row\",".utf8)
+        let ckptPrefix = Array("{\"t\":\"ckpt\",".utf8)
+        var ckptRange: Range<Int>?
+        var others: [Range<Int>] = []
+        let count = d.count
+        d.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+            guard let base = buf.baseAddress else { return }
+            func hasPrefix(_ at: Int, _ end: Int, _ p: [UInt8]) -> Bool {
+                guard end - at >= p.count else { return false }
+                return p.withUnsafeBytes { memcmp(base + at, $0.baseAddress!, p.count) == 0 }
+            }
+            var a = 0
+            while a < count {
+                // 只认以换行结尾的行：最后一个换行之后的内容是写了一半的，丢掉
+                guard let nl = memchr(base + a, 0x0A, count - a) else { break }
+                let b = base.distance(to: UnsafeRawPointer(nl))
+                if b > a {
+                    if hasPrefix(a, b, rowPrefix) {
+                        rowStarts.append(a)
+                        rowEnds.append(b)
+                    } else if hasPrefix(a, b, ckptPrefix) {
+                        ckptRange = a..<b
+                    } else {
+                        others.append(a..<b)
+                    }
+                }
+                a = b + 1
+            }
+        }
+        func parse(_ r: Range<Int>) -> [String: Any]? {
+            return (try? JSONSerialization.jsonObject(with: d.subdata(in: r))) as? [String: Any]
+        }
+        for r in others {
+            guard let obj = parse(r) else {
+                badLines += 1
+                continue
+            }
+            switch obj["t"] as? String {
+            case "header": header = obj
+            case "end": end = obj
+            default: break
+            }
+        }
+        if let r = ckptRange { lastCkpt = parse(r) }
+    }
+
+    var rowCount: Int { return rowStarts.count }
+
+    /// 第 i 条消息（文件里的顺序）。解析不了时返回 nil。
+    func row(_ i: Int) -> OcrRow? {
+        guard let obj = (try? JSONSerialization.jsonObject(with: data.subdata(in: rowStarts[i]..<rowEnds[i]))) as? [String: Any] else { return nil }
+        return parseJournalRow(obj)
+    }
+}
+
+struct JournalExportConfig {
+    var chatName: String
+    var ownName: String?
+    var since: Date?
+    var maxMessages: Int?
+    var calendar: Calendar
+    var now: Date
+    var csvPath: String
+    var jsonPath: String
+    var width: CGFloat
+    var debugLayout = false
+}
+
+/// 从进度文件生成最终的 CSV / JSON。文件里是新→旧，这里按旧→新读两遍：
+/// 第一遍求出要看过全部消息才能定的量（折行边界、每个头像对应的昵称、筛选后的条数），第二遍边整理边写出。
+func exportFromJournal(_ j: JournalFile, stats inStats: ExportStats, config c: JournalExportConfig,
+                       onSuccess: () -> Void, onFailure: () -> String) -> Int32 {
+    let n = j.rowCount
+    let defaultEdge = c.width - kOcrWrapMargin
+    var wrapEdge = defaultEdge
+    let canon = NameCanon()
+    var clusters = [Int32](repeating: -1, count: n)
+    var valid = [Bool](repeating: false, count: n)
+    var namePairs = Set<String>()        // 「头像类别 + 识别出的昵称」的不同组合，用来求全部不同的最终昵称
+    let filter = ExportFilter(since: c.since, maxMessages: c.maxMessages)
+    var noTime = 0, unread = 0, lowConf = 0, bad = j.badLines
+    for i in stride(from: n - 1, through: 0, by: -1) {
+        autoreleasepool {
+            guard let row = j.row(i) else {
+                bad += 1
+                return
+            }
+            valid[i] = true
+            for l in row.lines where l.x0 < kOcrContentLeft + 14 && l.x1 > wrapEdge && l.x1 < c.width - 60 { wrapEdge = l.x1 }
+            // 昵称、时间、置信度和折行边界无关，这一遍先用默认值整理
+            let r = composeOcrRow(row, wrapEdge: defaultEdge, calendar: c.calendar)
+            let k = canon.add(sig: row.avatarSig, name: r.name)
+            clusters[i] = Int32(k)
+            namePairs.insert("\(k)\u{1}\(r.name)")
+            filter.count(date: r.date, hasConf: true)
+            if r.gapBefore { filter.count(date: nil, hasConf: false) }
+            if r.date == nil { noTime += 1 }
+            if r.unread { unread += 1 }
+            if r.conf < 0.4 { lowConf += 1 }
+        }
+    }
+    canon.seal()
+    filter.seal()
+    var names = Set<String>()
+    for p in namePairs {
+        let parts = p.split(separator: "\u{1}", maxSplits: 1, omittingEmptySubsequences: false)
+        names.insert(canon.resolve(cluster: Int(parts[0]) ?? -1, name: parts.count > 1 ? String(parts[1]) : ""))
+    }
+    let senders = classifySenders(Array(names), chatName: c.chatName, ownName: c.ownName)
+
+    var stats = inStats
+    stats.extra.insert("文字识别：置信度偏低的消息 \(lowConf) 条（见 ocr_conf 列），含未识别内容的 \(unread) 条，没读出时间的 \(noTime) 条", at: 0)
+    if bad > 0 {
+        stats.complete = false
+        stats.extra.append("⚠ 进度文件里有 \(bad) 行损坏，已跳过")
+    }
+    return finishExport(filter: filter, stats: stats, chatName: c.chatName, csvPath: c.csvPath, jsonPath: c.jsonPath,
+                        now: c.now, calendar: c.calendar, onSuccess: onSuccess, onFailure: onFailure) { emit in
+        var ordinal = 0
+        for i in stride(from: n - 1, through: 0, by: -1) where valid[i] {
+            try autoreleasepool {
+                guard let row = j.row(i) else { return }
+                let r = composeOcrRow(row, wrapEdge: wrapEdge, calendar: c.calendar)
+                ordinal += 1
+                if c.debugLayout && (r.unread || r.date == nil || r.conf < 0.4 || r.content.hasPrefix("[")) {
+                    let t = r.date.map { isoString($0, c.calendar) } ?? "无时间"
+                    print("    [\(ordinal)] \(t) conf=\(r.conf) \(maskText(r.content.replacingOccurrences(of: "\n", with: "⏎"), limit: 60))")
+                }
+                try emit(ocrMessage(r, name: canon.resolve(cluster: Int(clusters[i]), name: r.name), senders: senders, calendar: c.calendar))
+                if r.gapBefore { try emit(gapMarkerMessage()) }
+            }
+        }
+    }
 }
 
 // MARK: - 命令行参数
@@ -1776,6 +2510,7 @@ struct Args {
     var cmd: String
     var flags: Set<String> = []
     var opts: [String: String] = [:]
+    var positional: [String] = []    // 不带 -- 的参数（recover 的进度文件路径）
 
     static let valued: Set<String> = ["depth", "max-nodes", "list-index", "list-id", "name", "out", "source", "max-messages",
                                       "since", "step", "max-step", "delay", "me-name", "idle-limit", "press", "click"]
@@ -1795,6 +2530,8 @@ struct Args {
                 } else {
                     flags.insert(key)
                 }
+            } else {
+                positional.append(a)
             }
             i += 1
         }
@@ -2253,6 +2990,10 @@ func runExport(_ args: Args) -> Int32 {
 
     let outDir = args.opts["out"] ?? "output"
     let maxMessages = args.int("max-messages")
+    if args.opts["max-messages"] != nil && (maxMessages ?? 0) <= 0 {
+        print("✗ --max-messages 应为正整数")
+        return 1
+    }
     var sinceDate: Date?
     if let s = args.opts["since"] {
         guard let p = parseTimeLabel(s, now: now, calendar: cal) else {
@@ -2333,6 +3074,7 @@ func runExport(_ args: Args) -> Int32 {
     var holdGrowth = 0
     var complete = false
     var stopReason = ""
+    var limitReached = false
     let started = Date()
     var lastReport = Date()
     var lastCheckpoint = Date()
@@ -2444,11 +3186,13 @@ func runExport(_ args: Args) -> Int32 {
                 }
                 if reached {
                     stopReason = "已到 --since 指定的日期"
+                    limitReached = true
                     break
                 }
             }
             if let m = maxMessages, acc.count >= m + 10 {
                 stopReason = "已达到 --max-messages"
+                limitReached = true
                 break
             }
         }
@@ -2469,8 +3213,9 @@ func runExport(_ args: Args) -> Int32 {
         if rewinds > 0 { extra.append("为补识别发送人往回滚动了 \(rewinds) 次") }
         if rs.avatarFallbacks > 0 { extra.append("有 \(rs.avatarFallbacks) 行昵称识别不出文字，改按头像区分（记为「未识别昵称N」）") }
     }
-    let stats = ExportStats(complete: complete, gaps: gaps, steps: steps, started: started, stopReason: stopReason,
+    var stats = ExportStats(complete: complete, gaps: gaps, steps: steps, started: started, stopReason: stopReason,
                             sourceLabel: "WeChat for Mac UI (Accessibility API), " + source.name, showSenders: resolver != nil, extra: extra)
+    stats.limitReached = limitReached
     return finishExport(msgs: msgs, stats: stats, chatName: chatName, base: base, now: now, calendar: cal,
                         maxMessages: maxMessages, sinceDate: sinceDate, savePartial: { writePartial(acc, to: partialPath) })
 }
@@ -2485,71 +3230,93 @@ struct ExportStats {
     var sourceLabel: String
     var showSenders: Bool
     var extra: [String] = []     // 追加在汇总后面的说明
+    var quiet = false            // 不打印汇总（自测用）
+    var limitReached = false     // 是按 --max-messages / --since 停下的：没采到最早一条也算正常结束
 }
 
-func finishExport(msgs all: [Message], stats: ExportStats, chatName: String, base: String, now: Date, calendar cal: Calendar,
-                  maxMessages: Int?, sinceDate: Date?, savePartial: () -> Void) -> Int32 {
-    var msgs = all
-    if let since = sinceDate {
-        msgs = msgs.filter { $0.date == nil || $0.date! >= since }
-    }
-    if let m = maxMessages, msgs.count > m {
-        msgs = Array(msgs.suffix(m))
-    }
-    for i in msgs.indices { msgs[i].index = i + 1 }
+func exportPaths(base: String, date: Date) -> (csv: String, json: String) {
+    let f = DateFormatter()
+    f.dateFormat = "yyyyMMdd"
+    let stamp = f.string(from: date)
+    return ("\(base)_\(stamp).csv", "\(base)_\(stamp).json")
+}
 
-    let stamp: String = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyyMMdd"
-        return f.string(from: now)
-    }()
-    let csvPath = "\(base)_\(stamp).csv"
-    let jsonPath = "\(base)_\(stamp).json"
-    let partialPath = base + ".partial.jsonl"
-    let meta: [(String, String)] = [
+func exportMeta(chatName: String, now: Date, calendar cal: Calendar, stats: ExportStats, count: Int) -> [(String, String)] {
+    return [
         ("chat", jsonString(chatName)),
         ("exported_at", jsonString(isoString(now, cal))),
         ("source", jsonString(stats.sourceLabel)),
         ("complete", stats.complete ? "true" : "false"),
         ("gaps", String(stats.gaps)),
-        ("message_count", String(msgs.count)),
+        ("message_count", String(count)),
     ]
+}
+
+/// 消息由 feed 按旧→新逐条给出（不要求全在内存里）；filter 必须已经数过一遍并 seal。
+/// onSuccess 在两个文件都写好之后调用；onFailure 在写失败时调用，返回一句说明（已采集的内容保存在哪）。
+func finishExport(filter: ExportFilter, stats: ExportStats, chatName: String, csvPath: String, jsonPath: String,
+                  now: Date, calendar cal: Calendar, onSuccess: () -> Void, onFailure: () -> String,
+                  feed: (_ emit: (Message) throws -> Void) throws -> Void) -> Int32 {
+    let meta = exportMeta(chatName: chatName, now: now, calendar: cal, stats: stats, count: filter.kept)
+    let sink: ExportSink
     do {
-        try renderCSV(msgs).write(toFile: csvPath, atomically: true, encoding: .utf8)
-        try renderJSON(msgs, meta: meta).write(toFile: jsonPath, atomically: true, encoding: .utf8)
-        try? FileManager.default.removeItem(atPath: partialPath)
+        sink = try ExportSink(csvPath: csvPath, jsonPath: jsonPath, meta: meta, withConf: filter.withConf)
+        do {
+            try feed { m in
+                if let out = filter.admit(m) { try sink.write(out) }
+            }
+            try sink.commit()
+        } catch {
+            sink.abort()
+            throw error
+        }
     } catch {
-        savePartial()
-        print("✗ 写入输出文件失败：\(error.localizedDescription)（已保存 \(partialPath)）")
+        print("✗ 写入输出文件失败：\(error.localizedDescription)（\(onFailure())）")
         return 1
     }
+    onSuccess()
+    let code: Int32 = stats.complete || stats.limitReached ? 0 : 3
+    if stats.quiet { return code }
 
     // 汇总与自检
-    let dated = msgs.compactMap { $0.date }
-    var inversions = 0
-    for i in dated.indices.dropFirst() where dated[i] < dated[i - 1] { inversions += 1 }
-    let byType = Dictionary(grouping: msgs, by: { $0.type }).mapValues { $0.count }
-    let bySender = Dictionary(grouping: msgs, by: { $0.sender }).mapValues { $0.count }
     func fmt(_ d: [String: Int]) -> String {
         return d.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: "，")
     }
     print("\n结束：\(stats.stopReason)（滚动 \(stats.steps) 次，用时 \(Int(Date().timeIntervalSince(stats.started))) 秒）")
-    print("  消息 \(msgs.count) 条；类型：\(fmt(byType))；发送人：\(fmt(bySender))")
-    print("  带时间 \(dated.count) 条，时间逆序 \(inversions) 处，缺口 \(stats.gaps) 处")
-    if let first = msgs.first(where: { !$0.time.isEmpty }), let last = msgs.last(where: { !$0.time.isEmpty }) {
-        print("  时间范围：\(first.time) ～ \(last.time)")
+    print("  消息 \(sink.count) 条；类型：\(fmt(sink.byType))；发送人：\(fmt(sink.bySender))")
+    print("  带时间 \(sink.dated) 条，时间逆序 \(sink.inversions) 处，缺口 \(stats.gaps) 处")
+    if !sink.firstTime.isEmpty {
+        print("  时间范围：\(sink.firstTime) ～ \(sink.lastTime)")
     }
     if stats.showSenders {
-        let byName = Dictionary(grouping: msgs.filter { !$0.senderName.isEmpty }, by: { $0.senderName })
-        let names = byName.sorted { $0.value.count > $1.value.count }.map { "「\($0.key)」→ \($0.value[0].sender)，\($0.value.count) 条" }
+        let names = sink.byName.sorted { $0.value.count != $1.value.count ? $0.value.count > $1.value.count : $0.key < $1.key }
+            .map { "「\($0.key)」→ \($0.value.sender)，\($0.value.count) 条" }
         print("  发送人昵称：" + (names.isEmpty ? "（没有识别到）" : names.prefix(30).joined(separator: "；")))
-        let unknown = msgs.filter { $0.sender == "unknown" }.count
-        if unknown > 0 { print("  ⚠ 有 \(unknown) 条消息没能识别发送人") }
+        if sink.unknown > 0 { print("  ⚠ 有 \(sink.unknown) 条消息没能识别发送人") }
     }
     for line in stats.extra { print("  " + line) }
     print("  CSV : \(csvPath)")
     print("  JSON: \(jsonPath)")
-    return stats.complete || maxMessages != nil || sinceDate != nil ? 0 : 3
+    return code
+}
+
+/// 消息已经全在内存里时的入口（直接读界面模式）。
+func finishExport(msgs all: [Message], stats: ExportStats, chatName: String, base: String, now: Date, calendar cal: Calendar,
+                  maxMessages: Int?, sinceDate: Date?, savePartial: () -> Void) -> Int32 {
+    let filter = ExportFilter(since: sinceDate, maxMessages: maxMessages)
+    for m in all { filter.count(date: m.date, hasConf: m.conf != nil) }
+    filter.seal()
+    let paths = exportPaths(base: base, date: now)
+    let partialPath = base + ".partial.jsonl"
+    return finishExport(filter: filter, stats: stats, chatName: chatName, csvPath: paths.csv, jsonPath: paths.json, now: now, calendar: cal,
+                        onSuccess: { try? FileManager.default.removeItem(atPath: partialPath) },
+                        onFailure: {
+                            savePartial()
+                            return "已保存 \(partialPath)"
+                        },
+                        feed: { emit in
+                            for m in all { try emit(m) }
+                        })
 }
 
 /// 截图识别模式的导出：对「聊天记录」窗口一边滚动一边截图，用系统文字识别读出发送人、时间和正文。
@@ -2595,6 +3362,10 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
     if chatName.isEmpty { chatName = "chat" }
     let outDir = args.opts["out"] ?? "output"
     let maxMessages = args.int("max-messages")
+    if args.opts["max-messages"] != nil && (maxMessages ?? 0) <= 0 {
+        print("✗ --max-messages 应为正整数")
+        return 1
+    }
     var sinceDate: Date?
     if let s = args.opts["since"] {
         guard let p = parseTimeLabel(s, now: now, calendar: cal) else {
@@ -2609,7 +3380,25 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
     let stepCap = args.int("max-step").map { CGFloat($0) }   // 每一步最多滚动多少点（默认大半屏）
     try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
     let base = outDir + "/" + sanitizeFileName(chatName) + partSuffix(args, now: now)
-    let partialPath = base + ".partial.jsonl"
+    let progressPath = base + ".progress.jsonl"
+    if let attrs = try? FileManager.default.attributesOfItem(atPath: progressPath), ((attrs[.size] as? NSNumber)?.intValue ?? 0) > 0 {
+        // 上次的采集没有正常结束（进程被杀或断电）：留下的进度文件改名保留，不覆盖
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = f.string(from: (attrs[.modificationDate] as? Date) ?? now)
+        var kept = "\(base).\(stamp).progress.jsonl"
+        var k = 2
+        while FileManager.default.fileExists(atPath: kept) {
+            kept = "\(base).\(stamp)-\(k).progress.jsonl"
+            k += 1
+        }
+        guard (try? FileManager.default.moveItem(atPath: progressPath, toPath: kept)) != nil else {
+            print("✗ 上次留下的进度文件 \(progressPath) 无法改名保留，为避免覆盖先停下。请手动把它移走后重试。")
+            return 1
+        }
+        print("提示：发现上次没有正常结束留下的进度文件，已改名保留：\(kept)")
+        print("      想把它转成 CSV / JSON，运行：recover \"\(kept)\"")
+    }
 
     print("会话：\(chatName)")
     print("数据来源：「聊天记录」窗口的截图 + 系统文字识别（正文可能有个别错字；夹在文字里的表情符号会丢失）")
@@ -2703,58 +3492,49 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
         var still = 0
         for _ in 0..<4000 {
             if gInterrupted != 0 { break }
-            moveMouse(inList)
-            usleep(40_000)
-            for _ in 0..<4 {
-                postScroll(at: inList, pixels: -olderSign * 500)
+            let atTop: Bool = autoreleasepool {
+                moveMouse(inList)
                 usleep(40_000)
-            }
-            usleep(delay)
-            moveMouse(outside)
-            usleep(110_000)
-            guard let (c, s) = grab() else { break }
-            let unchanged = s.sig == scan.sig
-            cap = c
-            scan = s
-            if unchanged {
-                still += 1
-                if still >= 2 { break }
-            } else {
+                for _ in 0..<4 {
+                    postScroll(at: inList, pixels: -olderSign * 500)
+                    usleep(40_000)
+                }
+                usleep(delay)
+                moveMouse(outside)
+                usleep(110_000)
+                guard let (c, s) = grab() else { return true }
+                let unchanged = s.sig == scan.sig
+                cap = c
+                scan = s
+                if unchanged {
+                    still += 1
+                    return still >= 2
+                }
                 still = 0
+                return false
             }
+            if atTop { break }
         }
     }
 
     let col = OcrCollector(scale: scale, width: win.rect.width)
-    col.ingest(cap, scan, bg: bg, final: false)
+    col.keepAll = args.flags.contains("verify-stream")
     let dateLeft = win.rect.width - kOcrDateWidth
     var oldest: Date?
-    var seenLines = 0
-    func trackDates() {
-        for l in col.lines[seenLines...] where l.x0 >= dateLeft {
-            if let d = parseOcrDate(l.text, calendar: cal), oldest == nil || d < oldest! { oldest = d }
-        }
-        seenLines = col.lines.count
+    col.onNewLine = { l in
+        guard l.x0 >= dateLeft, let d = parseOcrDate(l.text, calendar: cal) else { return }
+        if oldest == nil || d < oldest! { oldest = d }
     }
-    trackDates()
-
-    func composeAll(dropLast: Bool) -> [ComposedRow] {
-        var rows = splitRows(lines: col.lines, avatars: col.avatars, blobs: col.blobs, gapsAt: col.gapsAt,
-                             width: win.rect.width, docEnd: CGFloat(col.committedPx) / scale)
-        if dropLast, !rows.isEmpty { rows.removeLast() }   // 最下面那条可能还没露全
-        var wrapEdge = win.rect.width - kOcrWrapMargin
-        for r in rows {
-            for l in r.lines where l.x0 < kOcrContentLeft + 14 && l.x1 > wrapEdge && l.x1 < win.rect.width - 60 { wrapEdge = l.x1 }
-        }
-        return rows.map { composeOcrRow($0, wrapEdge: wrapEdge, calendar: cal) }.reversed()
+    guard let writer = JournalWriter(path: progressPath) else {
+        print("✗ 无法创建进度文件 \(progressPath)")
+        return 1
     }
-    func savePartial() {
-        let rows = composeAll(dropLast: true)
-        let lines = rows.map { r -> String in
-            let t = r.date.map { isoString($0, cal) } ?? ""
-            return "{\"sender_name\": \(jsonString(r.name)), \"time\": \(jsonString(t)), \"content\": \(jsonString(r.content))}"
-        }
-        try? (lines.joined(separator: "\n") + "\n").write(toFile: partialPath, atomically: true, encoding: .utf8)
+    let flusher = JournalFlusher(col: col, writer: writer)
+    guard flusher.writeHeader(journalHeader(chatName: chatName, ownName: ownName, timeZone: cal.timeZone, started: now, width: win.rect.width,
+                                            scale: scale, listHeight: CGFloat(scan.height) / scale, since: sinceDate, maxMessages: maxMessages)) else {
+        print("✗ 进度文件 \(progressPath) 写不进去（磁盘可能满了），没有开始采集。")
+        writer.close()
+        return 1
     }
 
     var idle = 0
@@ -2764,32 +3544,42 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
     var shrink: CGFloat = 1
     var complete = false
     var stopReason = ""
+    var limitReached = false
     let started = Date()
     var lastReport = Date()
-    var lastCheckpoint = Date()
     let hPt = CGFloat(scan.height) / scale
+    let writeFailed = "进度文件写不进去（磁盘可能满了）"
 
-    while true {
+    /// 取走当前这一帧的新内容，并把已经确定的消息写进进度文件。返回 false 表示进度文件写不进去了。
+    func take() -> Bool {
+        col.ingest(cap, scan, bg: bg, final: false)
+        return flusher.flush(all: false, steps: steps, oldest: oldest, lowMatches: lowMatches)
+    }
+
+    /// 采集循环的一步。返回 false 表示该停了（原因写在 stopReason 里）。
+    func step() -> Bool {
         if gInterrupted != 0 {
             stopReason = "用户中断"
-            break
+            return false
         }
         if single {
             complete = true
             stopReason = "列表只有一屏"
-            break
+            return false
         }
-        if let m = maxMessages, col.avatars.count >= m + 2 {
+        if let m = maxMessages, col.avatarTotal >= m + 2 {
             stopReason = "已达到 --max-messages"
-            break
+            limitReached = true
+            return false
         }
         if let s = sinceDate, let o = oldest, o < s {
             stopReason = "已到 --since 指定的日期"
-            break
+            limitReached = true
+            return false
         }
         guard topWindowID(at: inList) == win.id else {
             stopReason = "「聊天记录」窗口被挡住或被关闭"
-            break
+            return false
         }
         // 每一步最多滚大半屏，并且保证上一帧取到的位置还留在画面里
         var target = max(40, min(hPt * 0.7, CGFloat(col.lastCutLocal) / scale - 30, hPt - 120) * shrink)
@@ -2800,7 +3590,7 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
         steps += 1
         guard var (c2, s2) = grab() else {
             stopReason = "截图失败"
-            break
+            return false
         }
         var m = registerShift(prev: scan, cur: s2, expected: expectedShift(req))
         if m == nil {
@@ -2820,33 +3610,35 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
                     cap = c3
                     scan = s3
                     shrink = max(0.2, shrink * 0.5)
-                    continue
+                    return true
                 }
             }
             // 实在接不上：记一个缺口，从当前画面重新开始
             guard let (c4, s4) = grab() else {
                 stopReason = "截图失败"
-                break
+                return false
             }
             col.restartAfterGap(s4)
             cap = c4
             scan = s4
-            col.ingest(cap, scan, bg: bg, final: false)
-            trackDates()
+            if !take() {
+                stopReason = writeFailed
+                return false
+            }
             failures = 0
             shrink = 1
             idle = 0
-            continue
+            return true
         }
         if match.shift == 0 {
             idle += 1
             if idle >= idleLimit {
                 complete = true
                 stopReason = "已到最早一条"
-                break
+                return false
             }
             usleep(useconds_t(min(1_500_000, 200_000 * idle)))
-            continue
+            return true
         }
         if match.ratio < 0.9 { lowMatches += 1 }
         idle = 0
@@ -2855,40 +3647,153 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
         col.docTopPx += match.shift
         cap = c2
         scan = s2
-        col.ingest(cap, scan, bg: bg, final: false)
-        trackDates()
+        if !take() {
+            stopReason = writeFailed
+            return false
+        }
         if Date().timeIntervalSince(lastReport) > 3 {
             lastReport = Date()
             let oldestText = oldest.map { String(isoString($0, cal).prefix(10)) } ?? "?"
-            print("  已采集约 \(col.avatars.count) 条，最早到 \(oldestText)，用时 \(Int(Date().timeIntervalSince(started))) 秒")
+            print("  已采集约 \(col.avatarTotal) 条，最早到 \(oldestText)，用时 \(Int(Date().timeIntervalSince(started))) 秒")
         }
-        if Date().timeIntervalSince(lastCheckpoint) > 30 {
-            lastCheckpoint = Date()
-            savePartial()
-        }
+        return true
     }
-    if complete { col.ingest(cap, scan, bg: bg, final: true) }
-    moveMouse(outside)
 
-    let rows = composeAll(dropLast: !complete)
-    let msgs = buildOcrMessages(rows, calendar: cal, chatName: chatName, ownName: ownName)
+    // 每一步都包在 autoreleasepool 里：截图、文字识别会产生大量临时对象，不及时释放的话会一直积到进程退出
+    if autoreleasepool(invoking: take) {
+        while autoreleasepool(invoking: step) {}
+    } else {
+        stopReason = writeFailed
+    }
+    if complete {
+        autoreleasepool { col.ingest(cap, scan, bg: bg, final: true) }
+    }
+    moveMouse(outside)
+    _ = flusher.flush(all: true, dropLast: !complete, steps: steps, oldest: oldest, lowMatches: lowMatches)
+    flusher.writeEnd(complete: complete, limit: limitReached, stopReason: stopReason, steps: steps, lowMatches: lowMatches)
+    writer.close()
+    // 采集已经结束，内容都在进度文件里了：收尾期间再按 Ctrl+C 就直接退出，之后可以用 recover 重新生成
+    signal(SIGINT, SIG_DFL)
+
+    guard let journal = JournalFile(path: progressPath) else {
+        print("✗ 读不到进度文件 \(progressPath)")
+        return 1
+    }
     var extra: [String] = []
-    let noTime = rows.filter { $0.date == nil }.count
-    let unread = rows.filter { $0.unread }.count
-    let lowConf = rows.filter { $0.conf < 0.4 }.count
-    extra.append("文字识别：置信度偏低的消息 \(lowConf) 条（见 ocr_conf 列），含未识别内容的 \(unread) 条，没读出时间的 \(noTime) 条")
     if col.rescued > 0 { extra.append("有 \(col.rescued) 处很短的文字在整幅识别时被漏掉，已放大后补识别") }
     if lowMatches > 0 { extra.append("有 \(lowMatches) 步相邻两张截图的吻合度偏低（画面里有动图或正在加载的图片），已按位置接上") }
-    if args.flags.contains("debug-layout") {
-        for (i, r) in rows.enumerated() where r.unread || r.date == nil || r.conf < 0.4 || r.content.hasPrefix("[") {
-            let t = r.date.map { isoString($0, cal) } ?? "无时间"
-            print("    [\(i + 1)] \(t) conf=\(r.conf) \(maskText(r.content.replacingOccurrences(of: "\n", with: "⏎"), limit: 60))")
-        }
+    var stats = ExportStats(complete: complete, gaps: col.gapTotal, steps: steps, started: started, stopReason: stopReason,
+                            sourceLabel: kOcrSourceLabel, showSenders: true, extra: extra)
+    stats.limitReached = limitReached
+    let paths = exportPaths(base: base, date: now)
+    let config = JournalExportConfig(chatName: chatName, ownName: ownName, since: sinceDate, maxMessages: maxMessages, calendar: cal, now: now,
+                                     csvPath: paths.csv, jsonPath: paths.json, width: win.rect.width,
+                                     debugLayout: args.flags.contains("debug-layout"))
+    let keep = args.flags.contains("keep-progress")
+    let code = exportFromJournal(journal, stats: stats, config: config,
+                                 onSuccess: { if !keep { try? FileManager.default.removeItem(atPath: progressPath) } },
+                                 onFailure: { "已采集的内容还在 \(progressPath)，可以用 recover 重新生成" })
+    if code == 1 { return code }
+    if keep { print("  进度文件已保留：\(progressPath)") }
+    if col.keepAll {
+        let cmp = compareStreamWithLegacy(col: col, complete: complete, stats: stats, config: config)
+        for line in cmp.report { print("  " + line) }
+        if !cmp.same { return 5 }
     }
-    let stats = ExportStats(complete: complete, gaps: col.gapsAt.count, steps: steps, started: started, stopReason: stopReason,
-                            sourceLabel: "WeChat for Mac chat-history window (screenshots + OCR)", showSenders: true, extra: extra)
-    return finishExport(msgs: msgs, stats: stats, chatName: chatName, base: base, now: now, calendar: cal,
-                        maxMessages: maxMessages, sinceDate: sinceDate, savePartial: savePartial)
+    return code
+}
+
+/// 用一次性处理的做法把同一批数据再算一遍，和边采边写写出的两个文件逐字节比较。
+func compareStreamWithLegacy(col: OcrCollector, complete: Bool, stats: ExportStats, config c: JournalExportConfig)
+    -> (same: Bool, messages: [Message], report: [String]) {
+    let msgs = legacyOcrMessages(lines: col.allLines, avatars: col.allAvatars, blobs: col.allBlobs, gapsAt: col.allGaps, width: col.width,
+                                 docEnd: CGFloat(col.committedPx) / col.scale, dropLast: !complete, calendar: c.calendar,
+                                 chatName: c.chatName, ownName: c.ownName, since: c.since, maxMessages: c.maxMessages)
+    var plain = stats
+    plain.extra = []
+    let meta = exportMeta(chatName: c.chatName, now: c.now, calendar: c.calendar, stats: plain, count: msgs.count)
+    let want = [Data(renderCSV(msgs).utf8), Data(renderJSON(msgs, meta: meta).utf8)]
+    let got = [c.csvPath, c.jsonPath].map { (try? Data(contentsOf: URL(fileURLWithPath: $0))) ?? Data() }
+    if got == want {
+        return (true, msgs, ["✓ --verify-stream：边采边写的结果和一次性处理的结果逐字节一致（\(msgs.count) 条，CSV \(want[0].count) 字节，JSON \(want[1].count) 字节）"])
+    }
+    var report: [String] = []
+    for (k, name) in ["CSV", "JSON"].enumerated() where got[k] != want[k] {
+        var i = 0
+        let n = min(got[k].count, want[k].count)
+        while i < n && got[k][i] == want[k][i] { i += 1 }
+        report.append("✗ --verify-stream：\(name) 不一致：边采边写 \(got[k].count) 字节，一次性处理 \(want[k].count) 字节，第一处不同在第 \(i) 字节")
+    }
+    return (false, msgs, report)
+}
+
+/// recover：把进度文件转成 CSV / JSON。用于采集进程被强杀、断电之后，或者想用新的规则、新的 --me-name 重新生成。
+func runRecover(_ args: Args) -> Int32 {
+    guard let path = args.positional.first else {
+        print("用法：recover <进度文件路径> [--out 目录] [--name 名称] [--me-name 昵称] [--since yyyy-MM-dd] [--max-messages N]")
+        return 1
+    }
+    guard FileManager.default.fileExists(atPath: path), let journal = JournalFile(path: path) else {
+        print("✗ 读不到进度文件 \(path)")
+        return 1
+    }
+    guard (journal.header["format"] as? String) == kJournalFormat else {
+        print("✗ 这不是截图识别模式的进度文件（没有找到文件头）。")
+        return 1
+    }
+    if let v = journal.header["v"] as? Int, v > kJournalVersion {
+        print("✗ 这个进度文件的格式版本（\(v)）比本脚本支持的（\(kJournalVersion)）新，请用新版脚本恢复。")
+        return 1
+    }
+    var cal = Calendar.current
+    if let tz = (journal.header["tz"] as? String).flatMap({ TimeZone(identifier: $0) }) { cal.timeZone = tz }
+    let now = Date()
+    let chatName = args.opts["name"] ?? (journal.header["chat"] as? String) ?? "chat"
+    let ownName = args.opts["me-name"] ?? (journal.header["me_name"] as? String)
+    var since = parseJournalNum(journal.header["since"]).map { Date(timeIntervalSince1970: $0) }
+    if let s = args.opts["since"] {
+        guard let p = parseTimeLabel(s, now: now, calendar: cal) else {
+            print("✗ --since 的日期格式应为 yyyy-MM-dd")
+            return 1
+        }
+        since = p.date
+    }
+    var maxMessages = journal.header["max_messages"] as? Int
+    if args.opts["max-messages"] != nil {
+        guard let m = args.int("max-messages"), m > 0 else {
+            print("✗ --max-messages 应为正整数")
+            return 1
+        }
+        maxMessages = m
+    }
+    let width = CGFloat(parseJournalNum(journal.header["width"]) ?? 560)
+    let started = parseJournalNum(journal.header["started"]).map { Date(timeIntervalSince1970: $0) } ?? now
+    var outDir = args.opts["out"] ?? (path as NSString).deletingLastPathComponent
+    if outDir.isEmpty { outDir = "." }
+    try? FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+    // 不覆盖已有的导出文件
+    let base = outDir + "/" + sanitizeFileName(chatName)
+    var paths = exportPaths(base: base, date: started)
+    var k = 1
+    while FileManager.default.fileExists(atPath: paths.csv) || FileManager.default.fileExists(atPath: paths.json) {
+        paths = exportPaths(base: base + (k == 1 ? "_recovered" : "_recovered\(k)"), date: started)
+        k += 1
+    }
+
+    let tail = journal.end ?? journal.lastCkpt ?? [:]
+    var extra: [String] = []
+    if let r = tail["rescued"] as? Int, r > 0 { extra.append("有 \(r) 处很短的文字在整幅识别时被漏掉，已放大后补识别") }
+    if let l = tail["low_matches"] as? Int, l > 0 { extra.append("有 \(l) 步相邻两张截图的吻合度偏低（画面里有动图或正在加载的图片），已按位置接上") }
+    var stats = ExportStats(complete: (journal.end?["complete"] as? Bool) ?? false, gaps: (tail["gaps"] as? Int) ?? 0,
+                            steps: (tail["steps"] as? Int) ?? 0, started: now,
+                            stopReason: (journal.end?["stop_reason"] as? String) ?? "采集进程中途退出，没有正常结束",
+                            sourceLabel: (journal.header["source"] as? String) ?? kOcrSourceLabel, showSenders: true, extra: extra)
+    stats.quiet = args.flags.contains("quiet")
+    stats.limitReached = (journal.end?["limit"] as? Bool) ?? false
+    if !stats.quiet { print("从进度文件恢复：\(journal.rowCount) 条消息" + (journal.end == nil ? "（采集进程没有正常结束）" : "")) }
+    let config = JournalExportConfig(chatName: chatName, ownName: ownName, since: since, maxMessages: maxMessages, calendar: cal, now: now,
+                                     csvPath: paths.csv, jsonPath: paths.json, width: width, debugLayout: args.flags.contains("debug-layout"))
+    return exportFromJournal(journal, stats: stats, config: config, onSuccess: {}, onFailure: { "进度文件没有被改动" })
 }
 
 // MARK: - selftest：不依赖微信的逻辑自测
@@ -3309,12 +4214,612 @@ func runSelftest() -> Int32 {
         check(ok, "截图识别：合成长图逐帧拼接后，40 条消息的头像和图块各只取到一次")
     }
 
+    // ── 边采边写 ──
+    func rnd(_ s: inout UInt64, _ n: Int) -> Int { return Int(lcg(&s) % UInt64(n)) }
+    /// 第 i 条消息的日期行（i 越大越旧）。
+    func dateText(_ i: Int) -> String {
+        let d = cal.date(byAdding: .minute, value: -i * 7, to: now)!
+        let c = cal.dateComponents([.year, .month, .day, .hour, .minute], from: d)
+        return "\(c.year!)年\(c.month!)月\(c.day!)日 " + String(format: "%02d:%02d", c.hour!, c.minute!)
+    }
+    let tmpRoot = NSTemporaryDirectory() + "wechat_ui_export_selftest_\(getpid())"
+    try? FileManager.default.removeItem(atPath: tmpRoot)
+    try? FileManager.default.createDirectory(atPath: tmpRoot, withIntermediateDirectories: true)
+    func quietStats(complete: Bool, gaps: Int, steps: Int = 0) -> ExportStats {
+        var st = ExportStats(complete: complete, gaps: gaps, steps: steps, started: now, stopReason: "自测", sourceLabel: kOcrSourceLabel, showSenders: true)
+        st.quiet = true
+        return st
+    }
+
+    // 1. 分批取走已确定的消息，和最后一次性切分逐字段相同（随机数据）
+    func settleTrial(_ seed: UInt64) -> Bool {
+        var s = seed
+        let H: CGFloat = 583, W: CGFloat = 560
+        var fullLines: [DocLine] = []
+        var fullAvatars: [DocAvatar] = []
+        var fullBlobs: [InkBlob] = []
+        var y = 8 + rnd(&s, 40)
+        if rnd(&s, 3) == 0 { fullLines.append(dl("开头之前的残行", 68, 200, CGFloat(max(0, y - 20)))) }
+        let n = 12 + rnd(&s, 40)
+        var tops: [Int] = []
+        for i in 0..<n {
+            let top = CGFloat(y)
+            tops.append(y)
+            let hasAvatar = rnd(&s, 100) >= 12
+            if hasAvatar { fullAvatars.append(DocAvatar(y0: top, y1: top + 34, sig: i % 2 == 0 ? sigA : sigB)) }
+            if rnd(&s, 100) < 90 { fullLines.append(dl(i % 2 == 0 ? "阿青" : "小张", 68, 100, top + 3, h: 13)) }
+            if rnd(&s, 100) >= 4 {
+                if rnd(&s, 100) < 12 {
+                    // 被识别成很高的一行的日期：它的中心比顶部低很多，会晚到；有头像时它旁边的头像不能提前丢掉
+                    fullLines.append(dl(dateText(i), 411, 532, top + CGFloat(2 + rnd(&s, 11)), conf: 0.5, h: CGFloat(40 + rnd(&s, 500))))
+                } else {
+                    fullLines.append(dl(dateText(i), 411, 532, top + 4, conf: 0.5, h: 12))
+                    if !hasAvatar && rnd(&s, 100) < 30 { fullLines.append(dl(dateText(i), 390, 409, top + 4, conf: 0.5, h: 12)) }   // 位置相同的两个开头
+                }
+            }
+            var h = 45
+            switch rnd(&s, 10) {
+            case 0...6:
+                let k = rnd(&s, 5)
+                for j in 0..<k { fullLines.append(dl("正文\(i)-\(j)", 68, CGFloat(100 + rnd(&s, 340)), top + 23 + CGFloat(20 * j))) }
+                h = 45 + 20 * k
+            case 7:
+                let ih = 30 + rnd(&s, 900)
+                fullBlobs.append(InkBlob(rect: CGRect(x: 68, y: top + 24, width: 140, height: CGFloat(ih)), fill: 1, colorful: 0.4))
+                h = ih + 44
+            case 8:
+                fullBlobs.append(InkBlob(rect: CGRect(x: 68, y: top + 22, width: 248, height: 114), fill: 1, colorful: 0.05))
+                fullLines += [dl("卡片\(i)", 78, 200, top + 36, h: 14), dl("某某应用", 96, 150, top + 114, h: 12)]
+                h = 160
+            default:
+                break
+            }
+            if rnd(&s, 10) == 0 { fullBlobs.append(InkBlob(rect: CGRect(x: 68, y: top + 26, width: 6, height: 12), fill: 1, colorful: 0)) }
+            let pitch = rnd(&s, 100) < 15 ? 22 + rnd(&s, 9) : 65
+            y += max(pitch, h)
+        }
+        let docEnd = y + rnd(&s, 30)
+        // 采集前沿的各个位置
+        var cuts: [Int] = []
+        var c = 0
+        while c < docEnd {
+            c += 30 + rnd(&s, 420)
+            // 有时让前沿正好落在某条消息开头的边上（缺口记在前沿的位置上）
+            if rnd(&s, 3) == 0, let t = tops.first(where: { $0 >= c }) { c = t + rnd(&s, 9) }
+            cuts.append(min(c, docEnd))
+        }
+        let complete = rnd(&s, 2) == 0
+        let col = OcrCollector(scale: 1, width: W)
+        col.frameHeightPt = H
+        var refLines: [DocLine] = [], refAvatars: [DocAvatar] = [], refBlobs: [InkBlob] = [], refGaps: [CGFloat] = []
+        var got: [OcrRow] = []
+        var prev = 0
+        var idem = true
+        for (k, cut) in cuts.enumerated() {
+            let lo = CGFloat(prev), hi = CGFloat(cut)
+            if k > 0 && rnd(&s, 5) == 0 {
+                col.gapsAt.append(lo)
+                refGaps.append(lo)
+            }
+            for l in fullLines where l.midY > lo && l.midY <= hi || (k == 0 && l.midY <= hi) {
+                col.lines.append(l)
+                refLines.append(l)
+            }
+            // 头像、图块跨过前沿时被切成两段；头像的一段太矮或太高就检测不到
+            for a in fullAvatars {
+                let a0 = max(a.y0, lo), a1 = min(a.y1, hi)
+                guard a1 > a0, a1 - a0 >= 22, a1 - a0 <= 46 else { continue }
+                let piece = DocAvatar(y0: a0, y1: a1, sig: a.sig)
+                col.avatars.append(piece)
+                refAvatars.append(piece)
+            }
+            for b in fullBlobs {
+                let b0 = max(b.rect.minY, lo), b1 = min(b.rect.maxY, hi)
+                guard b1 > b0 else { continue }
+                var piece = b
+                piece.rect = CGRect(x: b.rect.minX, y: b0, width: b.rect.width, height: b1 - b0)
+                col.blobs.append(piece)
+                refBlobs.append(piece)
+            }
+            col.committedPx = cut
+            got += col.takeSettled(all: false)
+            if !col.takeSettled(all: false).isEmpty { idem = false }
+            prev = cut
+        }
+        if rnd(&s, 6) == 0 {
+            col.gapsAt.append(CGFloat(prev))   // 末尾的缺口，后面没有消息了
+            refGaps.append(CGFloat(prev))
+        }
+        got += col.takeSettled(all: true, dropLast: !complete)
+        var want = splitRows(lines: refLines, avatars: refAvatars, blobs: refBlobs, gapsAt: refGaps, width: W, docEnd: CGFloat(prev))
+        if !complete, !want.isEmpty { want.removeLast() }
+        return idem && got == want && col.lines.isEmpty && col.avatars.isEmpty
+    }
+    var settleFailed: [UInt64] = []
+    for seed in 1...300 where !settleTrial(UInt64(seed) &* 7919) { settleFailed.append(UInt64(seed)) }
+    check(settleFailed.isEmpty, "边采边写：分批取走已确定的消息，和最后一次性切分逐字段相同（300 份随机数据，失败 \(settleFailed.prefix(5))）")
+
+    // 2. 进度文件：一条消息编码再解码，逐字段相同
+    var jr = OcrRow(top: 1.0 / 3.0, bottom: 0.1 + 0.2, avatarSig: (0..<108).map { ($0 * 37) % 256 })
+    jr.gapBefore = true
+    jr.nameLines = [dl("引号\"反斜杠\\换行\n回车\r制表\t控制\u{1}\u{1F}删除\u{7F}", 68, 123.456789012345, 3.0000000000000004, conf: 0.3)]
+    jr.dateLine = dl("2026年12月9日 20:56", 411.25, 532.75, 1e-9, conf: 0.5, h: 12)
+    jr.lines = [dl("表情😀👨‍👩‍👧 分隔符\u{2028}\u{2029} 日本語 한글", 68, 440, 1234567.875), dl("", 0, 0, 0, conf: 1.0 / 3.0)]
+    var jb = InkBlob(rect: CGRect(x: 68, y: 100.5, width: 248, height: 113.99999999999999), fill: 0.8765432109876543, colorful: 1.0 / 7.0)
+    jb.animated = true
+    jr.blobs = [jb, InkBlob(rect: CGRect(x: 0, y: 0, width: 6, height: 12), fill: 1, colorful: 0)]
+    var jPlain = OcrRow(top: 65, bottom: 130)
+    jPlain.lines = [dl("只有正文", 68, 140, 88)]
+    func roundTrip(_ r: OcrRow) -> OcrRow? {
+        let text = journalRow(r, n: 1)
+        guard !text.contains("\n"), let obj = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else { return nil }
+        return parseJournalRow(obj)
+    }
+    check(roundTrip(jr) == jr && roundTrip(jPlain) == jPlain && roundTrip(sRows[2]) == sRows[2], "进度文件：一条消息写出再读回，逐字段相同（含特殊字符、除不尽的小数、空头像）")
+
+    // 3. 进度文件：末尾写了一半、中间有损坏的行
+    do {
+        let path = tmpRoot + "/torn.progress.jsonl"
+        let header = journalHeader(chatName: "小张", ownName: nil, timeZone: cal.timeZone, started: now, width: 560, scale: 2,
+                                   listHeight: 583, since: nil, maxMessages: nil) + "\n"
+        let rowTexts = sRows.prefix(5).enumerated().map { journalRow($0.element, n: $0.offset + 1) + "\n" }
+        let ck = "{\"t\":\"ckpt\",\"rows\":3,\"gaps\":0}\n"
+        let first = header + rowTexts[0] + rowTexts[1] + rowTexts[2] + ck
+        let second = rowTexts[3] + rowTexts[4] + "{\"t\":\"ckpt\",\"rows\":5,\"gaps\":1}\n"
+        let all = Array((first + second).utf8)
+        let firstLen = first.utf8.count
+        let r3 = firstLen + rowTexts[3].utf8.count, r4 = r3 + rowTexts[4].utf8.count
+        var tornOK = true
+        for len in firstLen...all.count {
+            FileManager.default.createFile(atPath: path, contents: Data(all[0..<len]))
+            guard let jf = JournalFile(path: path) else {
+                tornOK = false
+                break
+            }
+            let want = len >= r4 ? 5 : (len >= r3 ? 4 : 3)
+            let rows = (0..<jf.rowCount).map { jf.row($0) }
+            let wantCkpt = len == all.count ? 5 : 3
+            if jf.rowCount != want || jf.badLines != 0 || rows.contains(where: { $0 == nil }) || (jf.lastCkpt?["rows"] as? Int) != wantCkpt
+                || (jf.header["chat"] as? String) != "小张" || jf.end != nil || rows.last! != sRows[want - 1] {
+                tornOK = false
+                break
+            }
+        }
+        check(tornOK, "进度文件：在最后一批的任何位置被截断，读出的都恰好是截断点之前完整的消息")
+
+        // 中间一条消息损坏、另有一行乱码：跳过并计数，结果标成不完整
+        var broken = rowTexts
+        broken[1] = broken[1].replacingOccurrences(of: "\"gap\":", with: "\"gap\"")
+        let damaged = header + broken[0] + broken[1] + "这一行是乱码\n" + broken[2] + "{\"t\":\"end\",\"complete\":true,\"stop_reason\":\"x\",\"gaps\":0,\"steps\":9}\n"
+        FileManager.default.createFile(atPath: path, contents: Data(damaged.utf8))
+        var damagedOK = false
+        if let jf = JournalFile(path: path) {
+            let config = JournalExportConfig(chatName: "小张", ownName: "阿青", since: nil, maxMessages: nil, calendar: cal, now: now,
+                                             csvPath: tmpRoot + "/damaged.csv", jsonPath: tmpRoot + "/damaged.json", width: 560)
+            let code = exportFromJournal(jf, stats: quietStats(complete: true, gaps: 0), config: config, onSuccess: {}, onFailure: { "" })
+            let json = (try? String(contentsOfFile: config.jsonPath, encoding: .utf8)) ?? ""
+            damagedOK = jf.rowCount == 3 && jf.badLines == 1 && (jf.end?["steps"] as? Int) == 9 && code == 3
+                && json.contains("\"complete\": false") && json.contains("\"message_count\": 2")
+        }
+        check(damagedOK, "进度文件：中间有损坏的行时跳过并计数，导出结果标成不完整")
+
+        // 只有文件头：导出 0 条
+        FileManager.default.createFile(atPath: path, contents: Data(header.utf8))
+        var emptyOK = false
+        if let jf = JournalFile(path: path) {
+            let config = JournalExportConfig(chatName: "小张", ownName: nil, since: nil, maxMessages: nil, calendar: cal, now: now,
+                                             csvPath: tmpRoot + "/empty.csv", jsonPath: tmpRoot + "/empty.json", width: 560)
+            let st = quietStats(complete: true, gaps: 0)
+            let code = exportFromJournal(jf, stats: st, config: config, onSuccess: {}, onFailure: { "" })
+            var st2 = st
+            st2.extra = []
+            emptyOK = code == 0 && (try? Data(contentsOf: URL(fileURLWithPath: config.csvPath))) == Data(renderCSV([]).utf8)
+                && (try? Data(contentsOf: URL(fileURLWithPath: config.jsonPath)))
+                    == Data(renderJSON([], meta: exportMeta(chatName: "小张", now: now, calendar: cal, stats: st2, count: 0)).utf8)
+        }
+        check(emptyOK, "进度文件：只有文件头时导出 0 条")
+    }
+
+    // 4. 昵称纠正的逐条版本和原来的一次性版本结果相同（随机数据，头像特征的差距在聚类阈值附近）
+    var canonSeed: UInt64 = 99
+    var canonOK = true
+    let canonNames = ["阿青", "小张", "老王头", "VeryLongNameOfGroup"]
+    for _ in 0..<80 {
+        var rows: [ComposedRow] = []
+        let count = 10 + rnd(&canonSeed, 50)
+        for _ in 0..<count {
+            let k = rnd(&canonSeed, 4)
+            let noise = rnd(&canonSeed, 7) - 3
+            var sig = (0..<108).map { 30 + k * 9 + ($0 % 7) + noise }
+            if rnd(&canonSeed, 10) == 0 { sig = [] }
+            var name = canonNames[k]
+            switch rnd(&canonSeed, 10) {
+            case 0: name = ""
+            case 1: name = String(name.dropLast()) + "x"
+            case 2: name = "乱码" + name
+            default: break
+            }
+            rows.append(ComposedRow(name: name, date: nil, content: "x", conf: 1, avatarSig: sig, gapBefore: false, unread: false))
+        }
+        let nc = NameCanon()
+        let ids = rows.map { nc.add(sig: $0.avatarSig, name: $0.name) }
+        nc.seal()
+        let got = rows.indices.map { nc.resolve(cluster: ids[$0], name: rows[$0].name) }
+        if got != canonicalNames(rows) { canonOK = false }
+    }
+    check(canonOK, "边采边写：逐条喂入的昵称纠正和一次性处理的结果相同（80 份随机数据）")
+
+    // 5. 逐条写出的文件和整份生成的字符串逐字节相同（各种 --since / --max-messages 组合）
+    func legacyFiltered(_ all: [Message], _ since: Date?, _ maxN: Int?) -> [Message] {
+        var msgs = all
+        if let s = since { msgs = msgs.filter { $0.date == nil || $0.date! >= s } }
+        if let m = maxN, msgs.count > m { msgs = Array(msgs.suffix(m)) }
+        for i in msgs.indices { msgs[i].index = i + 1 }
+        return msgs
+    }
+    var sinkCase = 0
+    func sinkMatches(_ all: [Message], _ since: Date?, _ maxN: Int?, complete: Bool, limit: Bool = false) -> Bool {
+        sinkCase += 1
+        let base = tmpRoot + "/sink\(sinkCase)"
+        var st = quietStats(complete: complete, gaps: all.filter { $0.type == "gap" }.count)
+        st.limitReached = limit
+        let code = finishExport(msgs: all, stats: st, chatName: "会话\"名", base: base, now: now, calendar: cal,
+                                maxMessages: maxN, sinceDate: since, savePartial: {})
+        let want = legacyFiltered(all, since, maxN)
+        let paths = exportPaths(base: base, date: now)
+        let csvOK = (try? Data(contentsOf: URL(fileURLWithPath: paths.csv))) == Data(renderCSV(want).utf8)
+        let meta = exportMeta(chatName: "会话\"名", now: now, calendar: cal, stats: st, count: want.count)
+        let jsonOK = (try? Data(contentsOf: URL(fileURLWithPath: paths.json))) == Data(renderJSON(want, meta: meta).utf8)
+        let leftovers = FileManager.default.fileExists(atPath: paths.csv + ".tmp") || FileManager.default.fileExists(atPath: paths.json + ".tmp")
+        return csvOK && jsonOK && !leftovers && code == (complete || limit ? 0 : 3)
+    }
+    var sinkSeed: UInt64 = 2024
+    var sinkOK = true
+    for trial in 0..<40 {
+        var all: [Message] = []
+        let count = trial == 0 ? 0 : rnd(&sinkSeed, 40)
+        let ocrLike = trial % 2 == 0
+        for i in 0..<count {
+            if rnd(&sinkSeed, 8) == 0 {
+                all.append(gapMarkerMessage())
+                continue
+            }
+            let d: Date? = rnd(&sinkSeed, 6) == 0 ? nil : cal.date(byAdding: .minute, value: i * 3 - rnd(&sinkSeed, 5), to: now)
+            var m = Message(index: 0, time: d.map { isoString($0, cal) } ?? "", timeSource: d != nil ? "exact" : "",
+                            sender: ["me", "other", "unknown"][rnd(&sinkSeed, 3)], senderName: ["阿青", "小,张", ""][rnd(&sinkSeed, 3)],
+                            type: ["text", "image", "link"][rnd(&sinkSeed, 3)], content: "内容\(i)，带\"引号\"\n和换行", date: d)
+            if ocrLike { m.conf = [0.3, 0.5, 1.0][rnd(&sinkSeed, 3)] }
+            all.append(m)
+        }
+        let mid = cal.date(byAdding: .minute, value: count * 3 / 2, to: now)
+        let future = cal.date(byAdding: .day, value: 400, to: now)
+        for since in [nil, mid, future] {
+            for maxN in [nil, 1, 5, max(1, count - 1), count + 10] {
+                if !sinkMatches(all, since, maxN, complete: trial % 3 == 0, limit: trial % 5 == 1) { sinkOK = false }
+            }
+        }
+    }
+    check(sinkOK, "边采边写：逐条写出的 CSV / JSON 和整份生成的逐字节相同（40 份随机消息 × 15 种筛选组合）")
+    // --max-messages 正好切在一条消息和它后面的缺口标记之间：输出以缺口标记开头，和原来一样
+    var cutMsgs = [sMsgs[5], gapMarkerMessage(), sMsgs[7]]
+    cutMsgs[0].conf = 0.5
+    cutMsgs[2].conf = nil
+    check(sinkMatches(cutMsgs, nil, 2, complete: false) && legacyFiltered(cutMsgs, nil, 2)[0].type == "gap"
+          && sinkMatches(cutMsgs, nil, 1, complete: false) && sinkMatches(Array(cutMsgs.prefix(2)), nil, 1, complete: true)
+          && sinkMatches(sMsgs, nil, nil, complete: true),
+          "边采边写：--max-messages 切在消息和缺口标记之间、只剩缺口标记（没有 ocr_conf 列）等边界情况")
+
+    // 6. 端到端：合成长图逐帧采集，边采边写到进度文件再生成 CSV / JSON，和一次性处理的结果逐字节相同
+    struct SynMsg {
+        var top = 0
+        var height = 65
+        var kind = 0                 // 0 文字 1 图片 2 卡片
+        var hasAvatar = true
+        var name = ""
+        var texts: [(w: Int, text: String)] = []
+        var imageH = 0
+    }
+    struct SynResult {
+        var ok = false               // 边采边写和一次性处理逐字节相同
+        var code: Int32 = -1
+        var journal = ""
+        var csv = Data()
+        var json = Data()
+        var maxPending = 0           // 采集过程中留在内存里的头像数的最大值
+        var total = 0
+        var gaps = 0
+        var msgs: [Message] = []     // 一次性处理得到的消息
+    }
+    func synDoc(_ n: Int, seed: UInt64, noAvatarEvery: Int = 0, tallAt: [Int: Int] = [:]) -> [SynMsg] {
+        var s = seed
+        var out: [SynMsg] = []
+        var y = 12
+        for i in 0..<n {
+            var m = SynMsg()
+            m.top = y
+            m.name = i % 3 == 0 ? "阿青" : "小张"
+            if i % 17 == 9 { m.name = "" }                    // 昵称没识别出来
+            if i % 23 == 11 { m.name = "小弓" }                // 昵称识别错了一个字
+            m.hasAvatar = noAvatarEvery == 0 || i % noAvatarEvery != noAvatarEvery - 1
+            m.kind = i % 7 == 3 ? 1 : (i % 11 == 5 ? 2 : 0)
+            if let th = tallAt[i] {
+                m.kind = 1
+                m.imageH = th
+                m.height = th + 44
+            } else if m.kind == 1 {
+                m.imageH = 46 + rnd(&s, 200)
+                m.height = m.imageH + 44
+            } else if m.kind == 2 {
+                m.height = 160
+            } else {
+                let k = 1 + rnd(&s, 4)
+                for j in 0..<k { m.texts.append((w: 40 + rnd(&s, 330), text: "第\(i)条的第\(j)行")) }
+                m.height = 45 + 20 * k
+            }
+            y += m.height
+            out.append(m)
+        }
+        return out
+    }
+    var synCount = 0
+    func syntheticRun(_ msgs: [SynMsg], stopAfterFrames: Int? = nil, jumpAtFrame: Int? = nil, restartAtFrame: Int? = nil,
+                      ownName: String? = nil, maxMessages: Int? = nil) -> SynResult {
+        synCount += 1
+        var res = SynResult()
+        res.journal = tmpRoot + "/syn\(synCount).progress.jsonl"
+        let W = 560, listH = 583, headPx = Int(kOcrListTop)
+        let bgc = (250, 250, 250)
+        let docH = (msgs.last.map { $0.top + $0.height } ?? 0) + 30
+        let info = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let dctx = CGContext(data: nil, width: W, height: docH, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: info) else { return res }
+        func fill(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ c: (Int, Int, Int)) {
+            dctx.setFillColor(red: CGFloat(c.0) / 255, green: CGFloat(c.1) / 255, blue: CGFloat(c.2) / 255, alpha: 1)
+            dctx.fill(CGRect(x: x, y: docH - y - h, width: w, height: h))
+        }
+        fill(0, 0, W, docH, bgc)
+        for m in msgs {
+            let t = m.top
+            if m.hasAvatar { fill(24, t, 34, 34, m.name == "阿青" ? (200, 60, 60) : (60, 60, 200)) }
+            fill(68, t + 3, 40, 12, (120, 120, 120))
+            fill(411, t + 4, 110, 11, (160, 160, 160))
+            if m.kind == 0 {
+                for (k, tl) in m.texts.enumerated() { fill(68, t + 23 + 20 * k, tl.w, 14, (30, 30, 30)) }
+            } else if m.kind == 1 {
+                fill(68, t + 24, 160, m.imageH, (90, 150, 60))
+            } else {
+                fill(68, t + 22, 248, 114, (255, 255, 255))
+                fill(78, t + 36, 180, 14, (30, 30, 30))
+                fill(78, t + 114, 60, 12, (150, 150, 150))
+            }
+        }
+        guard let doc = dctx.makeImage() else { return res }
+        func frameAt(_ off: Int) -> (Capture, FrameScan)? {
+            let fh = headPx + listH
+            guard let ctx = CGContext(data: nil, width: W, height: fh, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: info) else { return nil }
+            ctx.setFillColor(red: 250.0 / 255, green: 250.0 / 255, blue: 250.0 / 255, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: W, height: fh))
+            ctx.draw(doc, in: CGRect(x: 0, y: fh - (headPx - off) - docH, width: W, height: docH))
+            ctx.fill(CGRect(x: 0, y: fh - headPx, width: W, height: headPx))
+            guard let img = ctx.makeImage(), let bmp = Bitmap(img) else { return nil }
+            let sc = scanFrame(bmp, top: headPx, x0: 20, x1: W - 16, avatarX: 20..<60, bg: bgc)
+            return (Capture(image: img, bitmap: bmp, origin: .zero, scale: 1), sc)
+        }
+        var off = 0
+        let col = OcrCollector(scale: 1, width: CGFloat(W))
+        col.keepAll = true
+        // 代替系统文字识别：按合成版面给出当前这一帧里的文字行
+        col.recognizer = { _, _ in
+            var out: [OCRLine] = []
+            func add(_ text: String, _ x: Int, _ y: Int, _ w: Int, _ h: Int, _ conf: Float) {
+                let mid = CGFloat(y - off) + CGFloat(h) / 2
+                if mid > 0 && mid < CGFloat(listH) {
+                    out.append(OCRLine(text: text, box: CGRect(x: x, y: y - off, width: w, height: h), confidence: conf))
+                }
+            }
+            for (i, m) in msgs.enumerated() {
+                if !m.name.isEmpty { add(m.name, 68, m.top + 3, 40, 12, 1) }
+                add(dateText(i), 411, m.top + 4, 110, 11, 0.5)
+                for (k, tl) in m.texts.enumerated() { add(tl.text, 68, m.top + 23 + 20 * k, tl.w, 14, k == 1 ? 0.3 : 1) }
+                if m.kind == 2 {
+                    add("卡片标题\(i)", 78, m.top + 36, 180, 14, 1)
+                    add("某某应用", 78, m.top + 114, 60, 12, 0.5)
+                }
+            }
+            return out
+        }
+        guard let writer = JournalWriter(path: res.journal) else { return res }
+        let flusher = JournalFlusher(col: col, writer: writer)
+        _ = flusher.writeHeader(journalHeader(chatName: "小张", ownName: ownName, timeZone: cal.timeZone, started: now, width: CGFloat(W), scale: 1,
+                                              listHeight: CGFloat(listH), since: nil, maxMessages: maxMessages))
+        guard var (cap, scan) = frameAt(0) else { return res }
+        var frames = 1
+        var complete = false
+        col.ingest(cap, scan, bg: bgc, final: false)
+        _ = flusher.flush(all: false, steps: 0, oldest: nil, lowMatches: 0)
+        while true {
+            if off + listH >= docH {
+                complete = true
+                break
+            }
+            if let stop = stopAfterFrames, frames >= stop { break }
+            var next = min(off + max(40, min(408, col.lastCutLocal - 30, listH - 120)), docH - listH)
+            if jumpAtFrame == frames { next = min(off + listH + 170, docH - listH) }   // 一步滚过了头，中间有一段没采到
+            guard let (c2, s2) = frameAt(next) else { return res }
+            if restartAtFrame == frames {
+                col.restartAfterGap(s2)                                               // 和上一帧接不上，从当前画面重新开始
+            } else {
+                col.docTopPx += next - off
+            }
+            off = next
+            cap = c2
+            scan = s2
+            col.ingest(cap, scan, bg: bgc, final: false)
+            _ = flusher.flush(all: false, steps: frames, oldest: nil, lowMatches: 0)
+            frames += 1
+            res.maxPending = max(res.maxPending, col.avatars.count)
+        }
+        if complete { col.ingest(cap, scan, bg: bgc, final: true) }
+        _ = flusher.flush(all: true, dropLast: !complete, steps: frames, oldest: nil, lowMatches: 0)
+        flusher.writeEnd(complete: complete, stopReason: "自测", steps: frames, lowMatches: 0)
+        writer.close()
+        res.total = col.avatarTotal
+        res.gaps = col.gapTotal
+        guard let jf = JournalFile(path: res.journal) else { return res }
+        let st = quietStats(complete: complete, gaps: col.gapTotal, steps: frames)
+        let config = JournalExportConfig(chatName: "小张", ownName: ownName, since: nil, maxMessages: maxMessages, calendar: cal, now: now,
+                                         csvPath: tmpRoot + "/syn\(synCount).csv", jsonPath: tmpRoot + "/syn\(synCount).json", width: CGFloat(W))
+        res.code = exportFromJournal(jf, stats: st, config: config, onSuccess: {}, onFailure: { "" })
+        let cmp = compareStreamWithLegacy(col: col, complete: complete, stats: st, config: config)
+        res.ok = cmp.same
+        res.msgs = cmp.messages
+        res.csv = (try? Data(contentsOf: URL(fileURLWithPath: config.csvPath))) ?? Data()
+        res.json = (try? Data(contentsOf: URL(fileURLWithPath: config.jsonPath))) ?? Data()
+        return res
+    }
+    // 采到头；两人单聊、不给自己的昵称；内存里留着的头像数不随消息数增长
+    let synA = syntheticRun(synDoc(70, seed: 5))
+    check(synA.ok && synA.code == 0 && synA.total == 70 && synA.msgs.count == 70 && synA.gaps == 0
+          && Set(synA.msgs.map { $0.sender }) == ["me", "other"] && synA.msgs.filter { $0.senderName == "小弓" }.isEmpty,
+          "边采边写（合成长图 70 条，采到头）：和一次性处理逐字节相同")
+    check(synA.maxPending > 0 && synA.maxPending <= 18, "边采边写：留在内存里的头像数有上限，不随消息数增长（最多 \(synA.maxPending) 个 / 共 \(synA.total) 条）")
+    // 没采到头就停下：最后一条丢掉
+    let synB = syntheticRun(synDoc(40, seed: 6), stopAfterFrames: 6)
+    check(synB.ok && synB.code == 3 && synB.msgs.count > 5 && synB.msgs.count < 40, "边采边写（中途停下）：和一次性处理逐字节相同")
+    // 两种缺口：一步滚过了头；和上一帧接不上后重新开始
+    let synC = syntheticRun(synDoc(45, seed: 7), jumpAtFrame: 3, restartAtFrame: 7, ownName: "阿青")
+    check(synC.ok && synC.gaps == 2 && synC.msgs.filter { $0.type == "gap" }.count == 2, "边采边写（两种缺口）：和一次性处理逐字节相同，缺口标记各在其位")
+    let synC2 = syntheticRun(synDoc(45, seed: 7), jumpAtFrame: 3, restartAtFrame: 7, ownName: "阿青", maxMessages: 9)
+    check(synC2.ok && synC2.code == 0 && synC2.msgs.count == 9, "边采边写（有缺口 + --max-messages）：和一次性处理逐字节相同")
+    // 比一屏还高的图（没有空白带可切）；头像和背景同色、只能靠日期行开头的消息
+    let synD = syntheticRun(synDoc(26, seed: 8, tallAt: [4: 1000, 15: 640]))
+    check(synD.ok && synD.msgs.count == 26 && synD.msgs.filter { $0.type == "image" }.count >= 2, "边采边写（比一屏还高的图）：和一次性处理逐字节相同")
+    let synE = syntheticRun(synDoc(36, seed: 9, noAvatarEvery: 5))
+    check(synE.ok && synE.msgs.count == 36 && synE.total < 36, "边采边写（头像检测不到、靠日期行开头）：和一次性处理逐字节相同")
+    // 折行边界要看全部消息：较新的消息里有一行停在临界位置，很旧的消息里有一行更长，把折行边界顶高，
+    // 于是较新那条的两行应当是换行而不是接在一起。采集时就把正文定稿的做法过不了这一条。
+    var wrapDoc = synDoc(30, seed: 10)
+    for i in wrapDoc.indices where wrapDoc[i].kind == 0 {
+        wrapDoc[i].texts = wrapDoc[i].texts.map { (w: min($0.w, 300), text: $0.text) }
+    }
+    wrapDoc[1].texts = [(w: 332, text: "停在临界位置的一行"), (w: 60, text: "下一行")]
+    wrapDoc[1].height = 85
+    wrapDoc[26].texts = [(w: 402, text: "很旧的一条里特别长的一行")]
+    wrapDoc[26].height = 65
+    var yy2 = 12
+    for i in wrapDoc.indices {
+        wrapDoc[i].top = yy2
+        yy2 += wrapDoc[i].height
+    }
+    let synF = syntheticRun(wrapDoc)
+    let wrapped = synF.msgs.first { $0.content.hasPrefix("停在临界位置的一行") }?.content ?? ""
+    check(synF.ok && wrapped == "停在临界位置的一行\n下一行", "边采边写（折行边界由更旧的消息决定）：和一次性处理逐字节相同")
+
+    // 7. recover：从留下的进度文件生成的结果和正常收尾相同；没有结束标记时只是标成不完整
+    var recoverCode: Int32 = -1
+    func recovered(_ journal: String, _ tag: String) -> (csv: Data, json: [String])? {
+        let dir = tmpRoot + "/" + tag
+        let code = runRecover(Args(["x", "recover", journal, "--out", dir, "--quiet"]))
+        recoverCode = code
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        guard code == 0 || code == 3, let c = files.first(where: { $0.hasSuffix(".csv") }), let j = files.first(where: { $0.hasSuffix(".json") }),
+              let csv = try? Data(contentsOf: URL(fileURLWithPath: dir + "/" + c)),
+              let json = try? String(contentsOfFile: dir + "/" + j, encoding: .utf8) else { return nil }
+        return (csv, json.components(separatedBy: "\n").filter { !$0.contains("\"exported_at\"") })
+    }
+    let synJSON = (String(data: synA.json, encoding: .utf8) ?? "").components(separatedBy: "\n").filter { !$0.contains("\"exported_at\"") }
+    let rec1 = recovered(synA.journal, "rec1")
+    check(rec1 != nil && recoverCode == 0 && rec1!.csv == synA.csv && rec1!.json == synJSON, "recover：从进度文件生成的结果和正常收尾相同")
+    let journalText = (try? String(contentsOfFile: synA.journal, encoding: .utf8)) ?? ""
+    let noEnd = journalText.components(separatedBy: "\n").filter { !$0.hasPrefix("{\"t\":\"end\"") }.joined(separator: "\n")
+    FileManager.default.createFile(atPath: tmpRoot + "/killed.progress.jsonl", contents: Data(noEnd.utf8))
+    let rec2 = recovered(tmpRoot + "/killed.progress.jsonl", "rec2")
+    let diff2 = rec2.map { r in zip(r.json, synJSON).filter { $0.0 != $0.1 }.map { $0.0 } } ?? []
+    check(rec2 != nil && recoverCode == 3 && rec2!.csv == synA.csv && rec2!.json.count == synJSON.count && diff2 == ["  \"complete\": false,"],
+          "recover：进程被杀留下的进度文件（没有结束标记）也能恢复，只是标成不完整")
+    // 退出码：没采到头时，被中断的是 3，按 --max-messages / --since 停下的是 0
+    let stoppedText = (try? String(contentsOfFile: synB.journal, encoding: .utf8)) ?? ""
+    _ = recovered(synB.journal, "rec3")
+    let interruptedCode = recoverCode
+    FileManager.default.createFile(atPath: tmpRoot + "/limit.progress.jsonl",
+                                   contents: Data(stoppedText.replacingOccurrences(of: "\"complete\":false,\"limit\":false", with: "\"complete\":false,\"limit\":true").utf8))
+    _ = recovered(tmpRoot + "/limit.progress.jsonl", "rec4")
+    check(stoppedText.contains("\"complete\":false,\"limit\":false") && interruptedCode == 3 && recoverCode == 0,
+          "退出码：没采到头时，被中断是 3，按 --max-messages / --since 停下是 0")
+    // 再恢复一次不覆盖前一次的结果
+    _ = recovered(synA.journal, "rec1")
+    check(((try? FileManager.default.contentsOfDirectory(atPath: tmpRoot + "/rec1")) ?? []).filter { $0.contains("_recovered") }.count == 2,
+          "recover：目标文件已存在时另起名字，不覆盖")
+    check(Args(["x", "recover", "a b.jsonl", "--out", "d", "--keep-progress"]).positional == ["a b.jsonl"]
+          && Args(["x", "export", "--out", "d", "--keep-progress"]).flags.contains("keep-progress"), "命令行：位置参数和新开关")
+    // 8. 进度文件写不进去（用进程的文件大小上限模拟磁盘满）：文件截回上一批末尾，这一批留到下次重试，
+    //    连续三次失败才要求停止；恢复之后补写，最终文件和从没失败过的逐字节相同
+    do {
+        func feed(_ col: OcrCollector, _ range: Range<Int>) {
+            for i in range {
+                let top = CGFloat(12 + 65 * i)
+                col.avatars.append(DocAvatar(y0: top, y1: top + 34, sig: i % 2 == 0 ? sigA : sigB))
+                col.lines.append(dl(i % 2 == 0 ? "阿青" : "小张", 68, 100, top + 3, h: 13))
+                col.lines.append(dl(dateText(i), 411, 532, top + 4, conf: 0.5, h: 12))
+                col.lines.append(dl("正文\(i)", 68, 200, top + 23))
+            }
+            col.committedPx = 12 + 65 * range.upperBound
+        }
+        func fileSize(_ path: String) -> Int {
+            return ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.intValue ?? -1
+        }
+        /// 分七批喂入，每批之后写一次。fail 为 true 时，第 0、4 批写完后把文件大小上限压到刚好不够写下一批，
+        /// 第 3、6 批之后放开：于是第 1～3 批、第 5～6 批写不进去，第 4 批和最后一次补写成功。
+        func run(_ path: String, fail: Bool) -> (results: [Bool], sizes: [Int], rows: Int) {
+            let col = OcrCollector(scale: 1, width: 560)
+            col.frameHeightPt = 583
+            guard let writer = JournalWriter(path: path) else { return ([], [], 0) }
+            let flusher = JournalFlusher(col: col, writer: writer)
+            _ = flusher.writeHeader(journalHeader(chatName: "小张", ownName: nil, timeZone: cal.timeZone, started: now, width: 560, scale: 1,
+                                                  listHeight: 583, since: nil, maxMessages: nil))
+            var results: [Bool] = [], sizes: [Int] = []
+            var saved = rlimit()
+            getrlimit(RLIMIT_FSIZE, &saved)
+            if fail { signal(SIGXFSZ, SIG_IGN) }
+            for b in 0..<7 {
+                feed(col, (b * 12)..<(b * 12 + 12))
+                results.append(flusher.flush(all: false, steps: b, oldest: nil, lowMatches: 0))
+                sizes.append(fileSize(path))
+                if fail && (b == 0 || b == 4) {
+                    var low = saved
+                    low.rlim_cur = rlim_t(sizes[b] + 100)
+                    setrlimit(RLIMIT_FSIZE, &low)
+                }
+                if fail && (b == 3 || b == 6) { setrlimit(RLIMIT_FSIZE, &saved) }
+            }
+            if fail { signal(SIGXFSZ, SIG_DFL) }
+            results.append(flusher.flush(all: true, steps: 7, oldest: nil, lowMatches: 0))
+            flusher.writeEnd(complete: true, stopReason: "自测", steps: 7, lowMatches: 0)
+            writer.close()
+            return (results, sizes, flusher.rowsWritten)
+        }
+        let good = run(tmpRoot + "/good.progress.jsonl", fail: false)
+        let full = run(tmpRoot + "/full.progress.jsonl", fail: true)
+        let goodData = try? Data(contentsOf: URL(fileURLWithPath: tmpRoot + "/good.progress.jsonl"))
+        let fullData = try? Data(contentsOf: URL(fileURLWithPath: tmpRoot + "/full.progress.jsonl"))
+        let jf = JournalFile(path: tmpRoot + "/full.progress.jsonl")
+        check(good.results == [Bool](repeating: true, count: 8) && good.sizes[1] > good.sizes[0] && good.rows == 84
+              && full.results == [true, true, true, false, true, true, true, true] && full.sizes.count == 7 && full.sizes[0] == good.sizes[0]
+              && full.sizes[1...3].allSatisfy { $0 == full.sizes[0] } && full.sizes[4] == good.sizes[4]
+              && full.sizes[5...6].allSatisfy { $0 == full.sizes[4] }
+              && goodData != nil && goodData == fullData && jf?.rowCount == 84 && jf?.badLines == 0 && jf?.end != nil,
+              "进度文件：写不进去时截回上一批末尾、留到下次重试，连续三次失败才要求停止（成功一次后重新计数）；补写后的文件和没失败过的逐字节相同")
+    }
+
+    try? FileManager.default.removeItem(atPath: tmpRoot)
+
     print(failures == 0 ? "✓ 自测通过：\(checks) 项全部正确" : "✗ 自测失败：\(failures)/\(checks) 项不正确")
     return failures == 0 ? 0 : 1
 }
 
 // MARK: - 入口
 
+setlinebuf(stdout)   // 输出被重定向到文件或管道时也逐行写出，进度提示不会积在缓冲区里
 let gArgs = Args(CommandLine.arguments)
 switch gArgs.cmd {
 case "selftest":
@@ -3323,12 +4828,15 @@ case "probe":
     exit(runProbe(gArgs))
 case "export":
     exit(runExport(gArgs))
+case "recover":
+    exit(runRecover(gArgs))
 default:
     print("""
     用法：
       swift wechat_ui_export.swift selftest              逻辑自测（不需要微信）
       swift wechat_ui_export.swift probe [--show-text]   探测微信窗口的界面结构
       swift wechat_ui_export.swift export [--name 名称] [--max-messages N] [--since yyyy-MM-dd] [--out 目录]
+      swift wechat_ui_export.swift recover <进度文件>     把截图识别模式留下的进度文件转成 CSV / JSON
     详细选项见文件开头的注释。
     """)
     exit(gArgs.cmd == "help" ? 0 : 64)

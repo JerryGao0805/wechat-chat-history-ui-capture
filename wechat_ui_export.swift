@@ -4329,6 +4329,74 @@ struct ListScreen {
     var grabInfo: () -> String = { "" }           // 最近一次截图的说明（--trace-steps 用）
 }
 
+/// 滚动之后列表有没有动（prev 是滚动前的截图，cur 是滚动后的）。
+/// 画面里有动图（动画表情、GIF）时，它占的那些像素行每张截图都不一样，所以不能要求两张截图逐行相同——
+/// 那样列表停住了也会一直被当成「还在动」。一直在变的行 grab 已经标出来，其余的行按帧间配准判断：位移为 0 就是没动。
+/// 配准不出来通常是滚过了一整屏（两张图没有共同的内容）；只有画面里有动图时才可能是「其实没动，只是能比的行太少」，
+/// 这时用 sameDates 比两张图里读到的日期（要做文字识别，所以只在这种情况下才调）。
+func listStayedPut(prev: FrameScan, cur: FrameScan, sameDates: () -> Bool) -> Bool {
+    guard prev.height == cur.height else { return false }
+    if prev.sig == cur.sig { return true }
+    if let m = registerShift(prev: prev, cur: cur, expected: nil) { return m.shift == 0 }
+    guard cur.volatile.contains(true) || prev.volatile.contains(true) else { return false }
+    return sameDates()
+}
+
+/// 两帧里的日期行是不是同样的文字、在同样的位置（差 3 点以内）。
+func sameDateLines(_ a: [OCRLine], _ b: [OCRLine]) -> Bool {
+    guard !a.isEmpty, a.count == b.count else { return false }
+    let x = a.sorted { $0.box.minY < $1.box.minY }, y = b.sorted { $0.box.minY < $1.box.minY }
+    return zip(x, y).allSatisfy { $0.text == $1.text && abs($0.box.minY - $1.box.minY) <= 3 }
+}
+
+let kToNewestLimit = 4000       // 回到最新一条最多滚多少次（每次几屏）
+let kToNewestWatch = 8          // 每滚这么多次核对一次日期（兜底）
+
+/// 回到最新一条（列表顶部）：往更新的方向一次滚几屏（fastNewer），连着两次没动就是到顶了。
+/// dateLines 给出一帧里的日期行。兜底：每滚 kToNewestWatch 次核对一次日期，连着两次核对日期行都原样没变
+/// （同样的文字、同样的位置）也算到顶——列表真在动的话，隔了几十屏不可能还是这样。byDates 表示是靠这条兜底停下的。
+func scrollToNewest(cap: Capture, scan: FrameScan, screen: ListScreen, fastNewer: () -> Void,
+                    dateLines: (Capture, FrameScan) -> [OCRLine], note: (Int) -> Void = { _ in })
+    -> (cap: Capture, scan: FrameScan, jumps: Int, byDates: Bool) {
+    var cur = (cap, scan)
+    var still = 0, jumps = 0
+    var watch: [OCRLine]? = nil
+    var watchHits = 0
+    var byDates = false
+    while jumps < kToNewestLimit && !screen.interrupted() {
+        let done: Bool = autoreleasepool {
+            fastNewer()
+            guard let next = screen.grab() else { return true }
+            let same = listStayedPut(prev: cur.1, cur: next.1,
+                                     sameDates: { sameDateLines(dateLines(cur.0, cur.1), dateLines(next.0, next.1)) })
+            cur = next
+            jumps += 1
+            note(jumps)
+            if same {
+                still += 1
+                return still >= 2
+            }
+            still = 0
+            if jumps % kToNewestWatch == 0 {
+                let now = dateLines(next.0, next.1)
+                if let w = watch, sameDateLines(w, now) {
+                    watchHits += 1
+                    if watchHits >= 2 {
+                        byDates = true
+                        return true
+                    }
+                } else {
+                    watchHits = 0
+                }
+                watch = now
+            }
+            return false
+        }
+        if done { break }
+    }
+    return (cur.0, cur.1, jumps, byDates)
+}
+
 /// export --continue 开始采集之前的定位结果。
 struct ContinueSeek {
     var cap: Capture
@@ -4359,7 +4427,8 @@ func seekContinueStart(anchor: Date, listHeight: Int, cap: Capture, scan: FrameS
         if let d = ds.first { note(d) }
         fastOlder(still > 0)
         guard let (c, s) = screen.grab() else { break }
-        let unchanged = s.sig == seek.scan.sig
+        let before = ds
+        let unchanged = listStayedPut(prev: seek.scan, cur: s, sameDates: { !before.isEmpty && dates(c, s) == before })
         seek.cap = c
         seek.scan = s
         if unchanged {
@@ -4378,14 +4447,15 @@ func seekContinueStart(anchor: Date, listHeight: Int, cap: Capture, scan: FrameS
     }
     var inside = 0        // 看到上次导出过的内容之后又退了几屏
     while seek.backed < kSeekBackLimit && !screen.interrupted() {
-        if let d = dates(seek.cap, seek.scan).last, d >= anchor {
+        let here = dates(seek.cap, seek.scan)
+        if let d = here.last, d >= anchor {
             seek.found = true
             if inside >= 2 { break }
             inside += 1
         }
         screen.scroll(-Int(Double(listHeight) * 0.8))
         guard let (c, s) = screen.grab() else { break }
-        let unchanged = s.sig == seek.scan.sig
+        let unchanged = listStayedPut(prev: seek.scan, cur: s, sameDates: { !here.isEmpty && dates(c, s) == here })
         seek.cap = c
         seek.scan = s
         if unchanged { break }      // 已经在列表顶部
@@ -4998,10 +5068,17 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
     }
     // 回到最新一条（列表顶部）
     if !args.flags.contains("from-current") && continueBase == nil && !single {
-        var still = 0
-        for _ in 0..<4000 {
-            if gInterrupted != 0 { break }
-            let atTop: Bool = autoreleasepool {
+        let dateLeft = win.rect.width - kOcrDateWidth
+        let began = Date()
+        var told = false
+        let topScreen = ListScreen(scroll: { scroll(olderSign * $0) },
+                                   grab: grab,
+                                   blocked: { topWindowID(at: inList) != win.id },
+                                   pause: { usleep(useconds_t($0 * 1_000_000)) },
+                                   interrupted: { gInterrupted != 0 })
+        let top = scrollToNewest(
+            cap: cap, scan: scan, screen: topScreen,
+            fastNewer: {
                 moveMouse(inList)
                 usleep(40_000)
                 for _ in 0..<4 {
@@ -5011,18 +5088,23 @@ func runExportOCR(_ args: Args, app: NSRunningApplication, appEl: AXUIElement, h
                 usleep(delay)
                 moveMouse(outside)
                 usleep(110_000)
-                guard let (c, s) = grab() else { return true }
-                let unchanged = s.sig == scan.sig
-                cap = c
-                scan = s
-                if unchanged {
-                    still += 1
-                    return still >= 2
+            },
+            dateLines: { c, s in
+                autoreleasepool {
+                    guard let crop = c.image.cropping(to: CGRect(x: 0, y: c.bitmap.height - s.height, width: c.bitmap.width, height: s.height)) else { return [] }
+                    return recognizeText(crop, scale: scale).filter { $0.box.minX >= dateLeft }
                 }
-                still = 0
-                return false
-            }
-            if atTop { break }
+            },
+            note: { _ in
+                if !told && Date().timeIntervalSince(began) > 3 {
+                    told = true
+                    print("正在滚回最新一条（列表顶部）……")
+                }
+            })
+        cap = top.cap
+        scan = top.scan
+        if top.byDates {
+            print("提示：画面里一直有内容在动（动图），是按日期没有再变化判断已经回到最新一条的。")
         }
     }
 
@@ -6804,6 +6886,9 @@ func runSelftest() -> Int32 {
         var continueBase: ContinueBase? = nil
         var seek = false                 // 接着采之前先定位（seekContinueStart），和真实运行时一样
         var seekGlitch = false           // 定位时看的第一帧里有一条日期被读成了很早
+        var animated: [Range<Int>] = []  // 动图：长图里这些像素行每次截图都不一样
+        var animFlagged = true           // 截图时这些行有没有被标成「一直在变」
+        var goTop = false                // 开始前先回到最新一条（scrollToNewest），和真实运行时一样
         var dateShift = 0
         var ownName: String? = nil
         var idleLimit = 8
@@ -6825,6 +6910,7 @@ func runSelftest() -> Int32 {
         var finalOff = 0
         var scrolls = 0
         var seek: (jumps: Int, backed: Int, found: Bool, stalled: Bool, off: Int)?   // 定位的结果、定位完画面停在哪
+        var top: (jumps: Int, off: Int, byDates: Bool)?   // 回到最新一条：滚了几次、停在哪、是不是靠日期兜底停下的
         var rows = 0                     // 进度文件里有多少行
     }
     var loopCount = 0
@@ -6845,6 +6931,11 @@ func runSelftest() -> Int32 {
         var dim = false
         var wentBack = false
         var bottomAt: Double?            // 第一次滚到整个列表最底的时刻
+        var frameNo = 0
+        var offOf: [ObjectIdentifier: Int] = [:]     // 每张截图是在列表滚到哪里时截的
+        func dateLinesOf(_ c: Capture) -> [OCRLine] {
+            return synLines(msgs, off: offOf[ObjectIdentifier(c.image)] ?? off, dateShift: sim.dateShift).filter { $0.box.minX >= CGFloat(synW) - kOcrDateWidth }
+        }
         func maxOff() -> Int { return max(0, limit - listH) }
         func startLoad() {
             if limit < docH && loadingUntil == nil { loadingUntil = clock + sim.loadSeconds }
@@ -6889,7 +6980,22 @@ func runSelftest() -> Int32 {
             grab: {
                 clock += 0.2
                 tick()
-                return synFrame(dim ? dimDoc : doc, docH, off)
+                guard let (c, sc) = synFrame(dim ? dimDoc : doc, docH, off) else { return nil }
+                offOf[ObjectIdentifier(c.image)] = off
+                if sim.animated.isEmpty { return (c, sc) }
+                // 动图：这些行的内容每次截图都不一样
+                frameNo += 1
+                var sig = sc.sig, blank = sc.blank, vol = sc.volatile
+                for r in sim.animated {
+                    let a = max(0, r.lowerBound - off), b = min(sc.height, r.upperBound - off)
+                    if a >= b { continue }
+                    for y in a..<b {
+                        sig[y] = UInt64(frameNo) &* 0x9E3779B97F4A7C15 &+ UInt64(y)
+                        blank[y] = false
+                        if sim.animFlagged { vol[y] = true }
+                    }
+                }
+                return (c, FrameScan(height: sc.height, sig: sig, blank: blank, avatar: sc.avatar, volatile: vol))
             },
             blocked: { false },
             pause: { s in
@@ -6907,13 +7013,18 @@ func runSelftest() -> Int32 {
                                               segment: sim.continueBase != nil, continueOf: sim.continueBase?.fileName))
         move(0)
         guard var (cap, scan) = screen.grab() else { return res }
+        if sim.goTop {
+            let t = scrollToNewest(cap: cap, scan: scan, screen: screen, fastNewer: { screen.scroll(-2000) }, dateLines: { c, _ in dateLinesOf(c) })
+            cap = t.cap
+            scan = t.scan
+            res.top = (t.jumps, off, t.byDates)
+        }
         var glitched = false
         if sim.seek, let b = sim.continueBase {
             let sk = seekContinueStart(anchor: b.anchor, listHeight: listH, cap: cap, scan: scan, screen: screen,
                                        fastOlder: { gentle in screen.scroll(gentle ? 60 : 2000) },
-                                       dates: { _, _ in
-                                           var ds = synLines(msgs, off: off, dateShift: sim.dateShift).filter { $0.box.minX >= CGFloat(synW) - kOcrDateWidth }
-                                               .compactMap { parseOcrDate($0.text, calendar: cal) }
+                                       dates: { c, _ in
+                                           var ds = dateLinesOf(c).compactMap { parseOcrDate($0.text, calendar: cal) }
                                            if sim.seekGlitch && !glitched {
                                                glitched = true
                                                ds.append(Date(timeIntervalSince1970: 86400 * 365 * 40))
@@ -7076,6 +7187,67 @@ func runSelftest() -> Int32 {
         let alternating = attachFrameByText(recent: rec4, frame: frame4)
         check(alias == 2000 + 28 * 65 - 10 && burst == nil && namesOnly == nil && alternating == nil,
               "按文字对位：每条都重复的昵称行分量小，不会把位置带偏；只有重复的昵称、日期或交替重复的句子可比时放弃")
+    }
+
+    // 9.10 画面里有动图（动画表情、GIF）：它占的像素行每张截图都不一样，判断「列表没动」时不能要求两张截图逐行相同
+    do {
+        let h = 600
+        func frame(_ salt: UInt64, animated: Range<Int> = 0..<0, flagged: Bool = true, shift: Int = 0) -> FrameScan {
+            var sig = [UInt64](repeating: 0, count: h), blank = [Bool](repeating: false, count: h), vol = [Bool](repeating: false, count: h)
+            for y in 0..<h {
+                let d = y + shift
+                blank[y] = d % 65 < 20
+                sig[y] = blank[y] ? 1 : UInt64(d) &* 0x9E3779B97F4A7C15
+                if animated.contains(y) {
+                    sig[y] = salt &* 31 &+ UInt64(y)
+                    blank[y] = false
+                    vol[y] = flagged
+                }
+            }
+            return FrameScan(height: h, sig: sig, blank: blank, avatar: [Bool](repeating: false, count: h), volatile: vol)
+        }
+        var asked = 0
+        func stayed(_ a: FrameScan, _ b: FrameScan, dates: Bool = false) -> Bool {
+            return listStayedPut(prev: a, cur: b, sameDates: { asked += 1; return dates })
+        }
+        let plain = stayed(frame(1), frame(2)) && !stayed(frame(1), frame(2, shift: 130)) && !stayed(frame(1), frame(2, shift: 100_000))
+        let anim = stayed(frame(1, animated: 40..<180), frame(2, animated: 40..<180))
+            && stayed(frame(1, animated: 40..<180, flagged: false), frame(2, animated: 40..<180, flagged: false))
+            && !stayed(frame(1, animated: 40..<180), frame(2, animated: 40..<180, shift: 130))
+        let before = asked
+        // 整幅画面都在动：像素行比不出来，才去问日期
+        let all = stayed(frame(1, animated: 0..<h), frame(2, animated: 0..<h), dates: true) && !stayed(frame(1, animated: 0..<h), frame(2, animated: 0..<h), dates: false)
+        check(plain && anim && all && before == 0 && asked == 2,
+              "动图：判断列表有没有动时跳过一直在变的像素行（标没标出来都行）；真滚动了不会看成没动；整幅画面都在动时才用日期兜底")
+        func dlines(_ ys: [CGFloat], _ t: String = "2026年12月9日 10:30") -> [OCRLine] {
+            return ys.map { OCRLine(text: t, box: CGRect(x: 411, y: $0, width: 110, height: 11), confidence: 1) }
+        }
+        check(sameDateLines(dlines([10, 80, 300]), dlines([300, 11, 79])) && !sameDateLines(dlines([10, 80, 300]), dlines([10, 80, 310]))
+              && !sameDateLines(dlines([10, 80]), dlines([10, 80, 300])) && !sameDateLines([], []) && !sameDateLines(dlines([10]), dlines([10], "2026年12月9日 10:31")),
+              "动图：日期兜底要求两帧的日期行文字相同、位置相同（差 3 点以内）")
+        // 最新一条是动图：回到最新一条时连着两次没动就停，不会一直滚下去；之后照常采到头
+        let topAnim = (loopDoc[0].top + 22)..<(loopDoc[0].top + loopDoc[0].height - 2)
+        var okTop = false
+        var note = ""
+        for flagged in [true, false] {
+            let r = loopRun(loopDoc, LoopSim(startOff: 2400, animated: [topAnim], animFlagged: flagged, goTop: true))
+            guard let t = r.top else { break }
+            okTop = t.off == 0 && t.jumps <= 5 && !t.byDates && r.complete && r.stopReason == "已到最早一条" && r.msgs.count == 70 && r.gaps == 0
+                && numbered(r.msgs) && sameContent(Array(r.msgs.dropLast()), Array(synA.msgs.dropLast()))
+            note = "\(t.jumps)"
+            if !okTop { break }
+        }
+        check(okTop, "动图：最新一条是动图时，回到最新一条滚 \(note) 次就认出到顶了，之后照常采到头（其余 69 条和没有动图时相同）")
+        // 大半个画面是没被标出来的动图：像素行和日期兜底都用不上，靠「隔了很多屏日期行还是原样」停下
+        let big = loopRun(loopDoc, LoopSim(startOff: 2400, interruptAtScroll: 100_000, animated: [0..<420], animFlagged: false, goTop: true))
+        check(big.top != nil && big.top!.off == 0 && big.top!.byDates && big.top!.jumps <= 3 * kToNewestWatch + 2,
+              "动图：画面大半都在动、比不出来时，回到最新一条靠日期不再变化停下（滚了 \(big.top?.jumps ?? -1) 次），不会滚满 \(kToNewestLimit) 次")
+        // 最早一条是动图：到头的判定照常
+        let last = loopDoc[loopDoc.count - 1]
+        let endAnim = loopRun(loopDoc, LoopSim(animated: [(last.top + 22)..<(last.top + last.height - 2)]))
+        check(endAnim.complete && endAnim.stopReason == "已到最早一条" && endAnim.msgs.count == 70 && endAnim.gaps == 0 && endAnim.endSeconds < 40
+              && sameContent(Array(endAnim.msgs.dropFirst()), Array(synA.msgs.dropFirst())),
+              "动图：最早一条是动图时照常判定到头（滚到底之后 \(Int(endAnim.endSeconds)) 秒）")
     }
 
     // 10. 接着上次的导出往更早采（--continue）
@@ -7359,6 +7531,13 @@ func runSelftest() -> Int32 {
             }
         }
         check(stuckOK, "接着采的定位：途中一直滚不动时不算到头；采到的都是上次已经导出过的，不写分段文件，上次的文件不动")
+        // 卡住的地方画面里正好有动图：照样认得出「没动」，不会把每次截图不同当成还在滚
+        var stuckAnim = false
+        if let b = fresh("d") {
+            let run = loopRun(long, LoopSim(startOff: 0, pages: [2500], loadSeconds: 100_000, continueBase: b, seek: true, animated: [2100..<2230]), outBase: dir + "/d/小张")
+            if let sk = run.seek { stuckAnim = sk.stalled && sk.jumps <= 3 && !run.complete && run.outcome == .notReached && run.scrolls < 200 }
+        }
+        check(stuckAnim, "接着采的定位：卡住的地方画面里有动图时照样认得出没动")
         _ = longH
     }
     // 10.8 选哪一份接着采、参数检查
